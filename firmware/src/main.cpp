@@ -253,9 +253,17 @@ void loadState() {
     mainsFailSince = millis();
   }
   unsigned long wr = p.getULong(NVS_WAN_REMAIN, 0);
+  // Clamp the persisted remainder to [1, wanTimeoutMs]; 0 means no live
+  // countdown to resurrect. Example: 10m timeout (600000ms) with 8m20s
+  // (500000ms) remaining means 1m40s (100000ms) already elapsed — set
+  // wanFailSince from that elapsed span, never from the remainder itself.
   if (wr > 0 && !isNodeDown()) {
-    wanDownNotified = true;
-    wanFailSince = millis() - min(wr, wanTimeoutMs);
+    unsigned long wrClamped = min(wr, wanTimeoutMs);
+    if (wrClamped > 0) {
+      unsigned long elapsed = wanTimeoutMs - wrClamped;
+      wanDownNotified = true;
+      wanFailSince = millis() - elapsed;
+    }
   }
   p.end();
 }
@@ -315,15 +323,26 @@ void resetFailureWindows() {
 // auto-confirm racing a late Pi command) is a no-op. A stale confirm that
 // arrives after self-recovery just dissolves the suspect state.
 void confirmWan(const char* src) {
-  if (wanDownNotified) return;
+  if (wanDownNotified) return;   // idempotent once latched
+  if (wanUpNow()) {
+    // Recovery raced the confirm: clear any suspect state and emit a ledger
+    // event so the Pi can drop its pending confirmation instead of latching.
+    // Guard on suspect state so repeated confirms stay idempotent.
+    if (wanSuspect || wanSuspectSince != 0 || wanFirstFailSince != 0) {
+      wanFirstFailSince = 0;
+      wanSuspect = false;
+      wanSuspectSince = 0;
+      addEvent("wan_cleared", "src=recovered");
+    }
+    return;
+  }
+  wanFirstFailSince = 0;
   wanSuspect = false;
   wanSuspectSince = 0;
-  if (!wanUpNow()) {
-    wanDownNotified = true;
-    wanFailSince = millis();
-    addEvent("wan_down", src);
-    persistCountdowns();
-  }
+  wanDownNotified = true;
+  wanFailSince = millis();
+  addEvent("wan_down", src);
+  persistCountdowns();
 }
 
 // Pi judged the suspect a false alarm (its own probes succeeded): drop all
@@ -867,6 +886,7 @@ void handleGetState() {
   d["mainsFailSinceMs"] = mainsDownNotified ? mainsOutageElapsed : 0;
   d["mainsReturnSuspect"] = mainsReturnSuspect;
   d["wanFailSinceMs"] = wanDownNotified ? (now - wanFailSince) : 0;
+  d["wanDownNotified"] = wanDownNotified;
   d["wanSuspect"] = wanSuspect;
   d["espUptimeMs"] = now - espBootTime;
   d["espResetReason"] = resetReasonStr();
