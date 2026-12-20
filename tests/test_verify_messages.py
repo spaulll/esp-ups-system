@@ -223,3 +223,18 @@ def test_online_verify_shows_mature_uptime(pm, wait_for):
     msg = _get(pm, "Confirmed Online")
     assert "Uptime: 10m" in msg, msg
     assert "Power was out" not in msg, msg
+
+
+def test_human_reason_prefers_effective_mains_delay_and_tolerates_bad_fields(pm):
+    pm._esp32_state = {"mainsDelayMs": 300000, "mainsDelayEffectiveMs": 180000,
+                       "wanTimeoutMs": 600000}
+    assert "3 min" in pm._human_reason("shutdown_mains_start")
+    assert "10 min" in pm._human_reason("shutdown_wan_start")
+    # configured-only (legacy effective field absent) -> configured delay
+    pm._esp32_state = {"mainsDelayMs": 300000}
+    assert "5 min" in pm._human_reason("shutdown_mains_start")
+    # malformed effective field falls back to configured delay, not default
+    pm._esp32_state = {"mainsDelayMs": 300000, "mainsDelayEffectiveMs": "bogus"}
+    assert "5 min" in pm._human_reason("shutdown_mains_start")
+    pm._esp32_state = {"mainsDelayMs": "bad", "mainsDelayEffectiveMs": None}
+    assert "5 min" in pm._human_reason("shutdown_mains_start")

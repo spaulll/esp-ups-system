@@ -71,6 +71,7 @@ OUTAGE_FILE  = os.path.join(STATE_DIR, "outage.json")
 HISTORY_FILE = os.path.join(STATE_DIR, "outage-history.json")
 MAINS_STABLE_FILE = os.path.join(STATE_DIR, "mains-stable.json")
 PENDING_CONF_FILE = os.path.join(STATE_DIR, "pending-confirmations.json")
+LIVE_MSG_FILE = os.path.join(STATE_DIR, "live-messages.json")
 HISTORY_MAX  = 10
 # Sub-WAN_ALERT_MIN_SEC restores are local TCP flaps, not user-meaningful
 # outages (DNS hiccups, single-poll blips). Dropped silently — never notified,
@@ -253,6 +254,34 @@ def _load_pending_conf():
     with _pending_conf_lock:
         _pending_conf.clear()
         _pending_conf.update(loaded)
+
+
+def _save_live_msgs():
+    """Persist live countdown/status message ids for restart cleanup/adopt."""
+    try:
+        with _lock:
+            data = {"cd_msg_id": _cd_msg_id, "status_msg_id": _status_msg_id}
+        _save_json(LIVE_MSG_FILE, data)
+    except Exception as e:
+        log.warning(f"failed to persist live message ids: {e}")
+
+
+def _load_live_msgs():
+    """Restore live message ids after a restart (malformed file -> blank)."""
+    global _cd_msg_id, _status_msg_id, _cd_last_sent, _status_last_sent
+    try:
+        data = _load_json(LIVE_MSG_FILE, {})
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    def _mid(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    with _lock:
+        _cd_msg_id = _mid(data.get("cd_msg_id"))
+        _status_msg_id = _mid(data.get("status_msg_id"))
+        _cd_last_sent = 0.0
+        _status_last_sent = 0.0
 
 def _load_seq():
     global _last_seq
@@ -457,15 +486,31 @@ def _human_reason(label):
     except Exception:
         s = {}
     if label == "shutdown_mains_start":
-        try:
-            mins = int((s.get("mainsDelayMs") or MAINS_DELAY_DEFAULT_MIN * 60000) // 60000)
-        except Exception:
+        mins = None
+        for key in ("mainsDelayEffectiveMs", "mainsDelayMs"):
+            try:
+                raw = s.get(key)
+                if raw is not None and not isinstance(raw, bool):
+                    n = int(float(raw) // 60000)
+                    if n > 0:
+                        mins = max(1, n)
+                        break
+            except Exception:
+                continue
+        if mins is None:
             mins = MAINS_DELAY_DEFAULT_MIN
         return f"Reason: Mains power was down for more than {mins} min"
     if label == "shutdown_wan_start":
+        mins = None
         try:
-            mins = int((s.get("wanTimeoutMs") or WAN_TIMEOUT_DEFAULT_MIN * 60000) // 60000)
+            raw = s.get("wanTimeoutMs")
+            if raw is not None and not isinstance(raw, bool):
+                n = int(float(raw) // 60000)
+                if n > 0:
+                    mins = max(1, n)
         except Exception:
+            pass
+        if mins is None:
             mins = WAN_TIMEOUT_DEFAULT_MIN
         return f"Reason: Internet was down for more than {mins} min"
     if label == "shutdown_manual_start":
@@ -1763,15 +1808,61 @@ def mains_down_notified():
         return bool(_esp32_state.get("mainsFailSinceMs", 0))
 
 
+def _as_ms(value, default=0):
+    """Positive millisecond int from possibly-missing/malformed JSON."""
+    try:
+        if isinstance(value, bool):
+            return default
+        n = int(float(value))
+        return n if n > 0 else default
+    except Exception:
+        return default
+
+
+def _countdown_timers(state):
+    """Active countdown timers: {'mains': (fail_ms, delay_ms), ...}.
+
+    Suppressed by shutdown flags or manual override, matching /status.
+    WAN requires wanFailSinceMs > 0; older firmware missing that field
+    simply has no WAN timer (no crash, no invented countdown).
+    """
+    if not isinstance(state, dict) or not state:
+        return {}
+    if (state.get("sdMains") or state.get("sdWAN") or state.get("sdManual")
+            or state.get("manualOverride")):
+        return {}
+    timers = {}
+    mfail = _as_ms(state.get("mainsFailSinceMs"), 0)
+    if mfail > 0:
+        mdelay = (_as_ms(state.get("mainsDelayEffectiveMs"), 0)
+                  or _as_ms(state.get("mainsDelayMs"), 0)
+                  or MAINS_DELAY_DEFAULT_MIN * 60000)
+        timers["mains"] = (mfail, mdelay)
+    wfail = _as_ms(state.get("wanFailSinceMs"), 0)
+    if wfail > 0:
+        wdelay = (_as_ms(state.get("wanTimeoutMs"), 0)
+                  or WAN_TIMEOUT_DEFAULT_MIN * 60000)
+        timers["wan"] = (wfail, wdelay)
+    return timers
+
+
+def _countdown_elapsed_ms(raw_ms, delay_ms, state_ts, now, stale):
+    """Elapsed = cached fail age + wall-clock since poll, clamped to delay.
+
+    Sensor-stale state is frozen at its last-known age (no extrapolation).
+    """
+    if stale or not state_ts:
+        elapsed = raw_ms
+    else:
+        elapsed = raw_ms + max(0.0, now - state_ts) * 1000.0
+    return max(0.0, min(float(elapsed), float(delay_ms)))
+
+
 def _countdown_active():
-    """True while a real mains countdown is running (not overridden/shut down)."""
+    """True while a real mains *or WAN* countdown is running."""
     with _lock:
         s = dict(_esp32_state)
-    if not s:
-        return False
-    if s.get("sdMains") or s.get("sdWAN") or s.get("sdManual") or s.get("manualOverride"):
-        return False
-    return (s.get("mainsFailSinceMs", 0) or 0) > 0
+    return bool(_countdown_timers(s))
 
 def cmd_status():
     with _lock:
@@ -1805,29 +1896,38 @@ def cmd_status():
         lines.append("⏸ <b>Auto-shutdown suspended (manual override)</b> — "
                      "use /off to shut the server down.")
 
-    # Extrapolate elapsed from cached mainsFailSinceMs using wall-clock, the
-    # same way the live countdown card does — so /status never looks stale.
-    # Only render when a real countdown is active: flags/override suppress it
-    # exactly like _countdown_active(), never showing a contradictory timer.
-    mfail = s.get("mainsFailSinceMs", 0) or 0
-    mdelay = s.get("mainsDelayEffectiveMs") or s.get("mainsDelayMs", 300000) or 1
-    counting = (mfail > 0
-                and not (s.get("sdMains") or s.get("sdWAN") or s.get("sdManual")
-                         or s.get("manualOverride")))
-    if counting:
+    # Extrapolate elapsed from cached mainsFailSinceMs/wanFailSinceMs using
+    # wall-clock, the same way the live countdown card does — so /status never
+    # looks stale. Only render when a real countdown is active: flags/override
+    # suppress it exactly like _countdown_active(). Stale sensor data freezes
+    # the numbers at last-known (no advancing timer on cached state).
+    timers = _countdown_timers(s)
+    now = time.time()
+    if "mains" in timers:
+        mfail, mdelay = timers["mains"]
         if s.get("mainsReturnSuspect"):
             lines.append("")
             lines.append("🟡 <b>Power is back — checking stability…</b>")
             lines.append("    If it falls again, the countdown resumes where it paused.")
         else:
-            mfail = min(mfail + (time.time() - ts) * 1000 if ts else mfail, mdelay)
-            down_s = int(mfail // 1000)
-            remain = max(0, (mdelay - mfail) // 1000)
-            frac = max(0.0, min(1.0, mfail / mdelay))
+            m_elapsed = _countdown_elapsed_ms(mfail, mdelay, ts, now, sensor_blind)
+            down_s = int(m_elapsed // 1000)
+            remain = max(0, (mdelay - m_elapsed) // 1000)
+            frac = max(0.0, min(1.0, m_elapsed / mdelay))
             lines.append("")
             lines.append(f"⏳ <b>Power down for {fmt_downtime(down_s)}</b>")
             lines.append(f"    Auto-shutdown in <b>{fmt_downtime(remain)}</b>")
             lines.append(f"    <code>{_bar(frac)}</code>  {int(frac * 100)}%")
+    if "wan" in timers:
+        wfail, wdelay = timers["wan"]
+        w_elapsed = _countdown_elapsed_ms(wfail, wdelay, ts, now, sensor_blind)
+        down_s = int(w_elapsed // 1000)
+        remain = max(0, (wdelay - w_elapsed) // 1000)
+        frac = max(0.0, min(1.0, w_elapsed / wdelay))
+        lines.append("")
+        lines.append(f"🌐 <b>Internet down for {fmt_downtime(down_s)}</b>")
+        lines.append(f"    Auto-shutdown in <b>{fmt_downtime(remain)}</b>")
+        lines.append(f"    <code>{_bar(frac)}</code>  {int(frac * 100)}%")
     if s.get("sdMains") or s.get("sdWAN") or s.get("sdManual"):
         reason = "manual /off"
         if s.get("sdMains") and s.get("sdWAN"): reason = "power + internet loss"
@@ -2155,13 +2255,28 @@ def cmd_history():
     lines = ["🗂 <b>Outage History</b> (newest first)\n────"]
     cause_word = {"mains": "power", "wan": "internet", "manual": "manual"}
     for e in reversed(entries[-HISTORY_MAX:]):
+        if not isinstance(e, dict):
+            continue
         try:
-            start_s = time.strftime("%m-%d %H:%M", time.localtime(float(e["start"])))
+            start_ts = float(e["start"])
+            start_dt = time.localtime(start_ts)
+            start_s = time.strftime("%m-%d %H:%M", start_dt)
         except Exception:
+            start_ts = None
+            start_dt = None
             start_s = "--"
         if e.get("end"):
             try:
-                end_s = time.strftime("%H:%M", time.localtime(float(e["end"])))
+                end_ts = float(e["end"])
+                end_dt = time.localtime(end_ts)
+                # Same-day end reads clean ("04:10"); multi-day adds the date
+                # so "23:50 → 00:10" can never be misread as 10 minutes.
+                if (start_dt is not None
+                        and time.strftime("%Y-%m-%d", start_dt)
+                        == time.strftime("%Y-%m-%d", end_dt)):
+                    end_s = time.strftime("%H:%M", end_dt)
+                else:
+                    end_s = time.strftime("%m-%d %H:%M", end_dt)
             except Exception:
                 end_s = "?"
             dur = e.get("downtime_sec")
@@ -2178,14 +2293,42 @@ def handle_command(cmd, arg):
     global _status_msg_id, _status_last_sent
     if cmd == "/status":
         text = cmd_status()
-        # live-edit: during a countdown, send once and keep the reply updated
+        # live-edit: during a countdown, send once and keep the reply updated.
+        # A repeated /status edits the existing live message in place (or
+        # deletes it before replacement) so old messages are never orphaned.
         if _countdown_active():
-            mid = _tg_send_msg(text)
+            with _lock:
+                existing = _status_msg_id
+            if existing is not None:
+                try:
+                    ok = _tg_edit_msg(existing, text)
+                except Exception as e:
+                    log.warning(f"status live edit raised: {e}")
+                    ok = False
+                if ok:
+                    with _lock:
+                        _status_last_sent = time.time()
+                    return None
+                try:
+                    _tg_del_msg(existing)
+                except Exception as e:
+                    log.warning(f"status old delete raised: {e}")
+                with _lock:
+                    _status_msg_id = None
+                _save_live_msgs()
+            try:
+                mid = _tg_send_msg(text)
+            except Exception as e:
+                log.warning(f"status live send raised: {e}")
+                mid = None
             if mid is not None:
                 with _lock:
                     _status_msg_id = mid
                     _status_last_sent = time.time()
+                _save_live_msgs()
                 return None
+            log.warning("failed to send live /status reply")
+            return text
         return text
     if cmd == "/diag":
         return cmd_diag()
@@ -2212,34 +2355,55 @@ def telegram_loop():
 
 
 def _build_countdown_card():
-    """Live mains countdown card, or None if no countdown is running."""
+    """Live countdown card (mains and/or WAN), or None if none is running.
+
+    Sensor-stale cached state renders a FROZEN last-known card with an
+    explicit warning — never a timer that keeps extrapolating blind data.
+    """
     with _lock:
         s = dict(_esp32_state)
         ts = _esp_state_ts
-    if not s:
+        sensor_blind = _sensor_dead_since is not None
+    timers = _countdown_timers(s)
+    if not timers:
         return None
-    if s.get("sdMains") or s.get("sdWAN") or s.get("sdManual") or s.get("manualOverride"):
-        return None
-    mfail = s.get("mainsFailSinceMs", 0) or 0
-    mdelay = s.get("mainsDelayEffectiveMs") or s.get("mainsDelayMs", 300000) or 1
-    if mfail <= 0:
-        return None
-    if s.get("mainsReturnSuspect"):
-        # Power came back but is being proven (60s rule): show the SAME live
-        # card with an honest "checking" message, never a growing timer.
-        return ("🟡 <b>Power is back — checking stability…</b>\n"
+    now = time.time()
+    blocks = []
+    if "mains" in timers:
+        mfail, mdelay = timers["mains"]
+        if s.get("mainsReturnSuspect"):
+            # Power came back but is being proven (60s rule): show an honest
+            # "checking" message, never a growing timer.
+            blocks.append(
+                "🟡 <b>Power is back — checking stability…</b>\n"
                 "Electricity returned but must stay steady before I trust it.\n"
                 "If it falls again, the countdown resumes where it paused.")
-    now_ms = (time.time() - ts) * 1000 if ts else 0
-    elapsed = max(0, min(mfail + now_ms, mdelay))
-    remain = max(0, mdelay - elapsed)
-    down = int(elapsed // 1000)
-    left = int(remain // 1000)
-    frac = elapsed / mdelay if mdelay else 0
-    bar = _bar(frac)
-    return (f"🔴 <b>Power down for {fmt_downtime(down)}</b>\n"
+        else:
+            elapsed = _countdown_elapsed_ms(mfail, mdelay, ts, now, sensor_blind)
+            remain = max(0, mdelay - elapsed)
+            down = int(elapsed // 1000)
+            left = int(remain // 1000)
+            frac = elapsed / mdelay if mdelay else 0
+            blocks.append(
+                f"🔴 <b>Power down for {fmt_downtime(down)}</b>\n"
+                f"   Auto-shutdown in <b>{fmt_downtime(left)}</b>\n"
+                f"   <code>{_bar(frac)}</code>  {int(frac * 100)}%")
+    if "wan" in timers:
+        wfail, wdelay = timers["wan"]
+        elapsed = _countdown_elapsed_ms(wfail, wdelay, ts, now, sensor_blind)
+        remain = max(0, wdelay - elapsed)
+        down = int(elapsed // 1000)
+        left = int(remain // 1000)
+        frac = elapsed / wdelay if wdelay else 0
+        blocks.append(
+            f"🌐 <b>Internet down for {fmt_downtime(down)}</b>\n"
             f"   Auto-shutdown in <b>{fmt_downtime(left)}</b>\n"
-            f"   <code>{bar}</code>  {int(frac * 100)}%")
+            f"   <code>{_bar(frac)}</code>  {int(frac * 100)}%")
+    card = "\n\n".join(blocks)
+    if sensor_blind:
+        card = ("⚠️ <b>Sensor unreachable — last known countdown</b>\n"
+                + card)
+    return card
 
 
 def _cd_interval(elapsed_ms, delay_ms):
@@ -2258,6 +2422,24 @@ def _cd_interval(elapsed_ms, delay_ms):
     return int(round(5 + 40 * min(1.0, max(0.0, f))))   # 5s .. 45s
 
 
+def _active_cd_interval():
+    """Tightest adaptive cadence among active timers (mains and/or WAN).
+
+    Uses elapsed time extrapolated from the last poll (same math as the
+    rendered cards) so cadence tracks the true remaining time between polls.
+    """
+    with _lock:
+        s = dict(_esp32_state)
+        ts = _esp_state_ts
+        sensor_blind = _sensor_dead_since is not None
+    now = time.time()
+    vals = []
+    for _kind, (raw_ms, delay_ms) in _countdown_timers(s).items():
+        elapsed = _countdown_elapsed_ms(raw_ms, delay_ms, ts, now, sensor_blind)
+        vals.append(_cd_interval(elapsed, delay_ms))
+    return min(vals) if vals else 5
+
+
 def _countdown_tick():
     """One update cycle for the live countdown card. Returns True if a card is live."""
     global _cd_last_sent, _cd_msg_id
@@ -2267,33 +2449,50 @@ def _countdown_tick():
         status_live = _status_msg_id is not None
     if status_live:
         if _cd_msg_id is not None:
-            _tg_del_msg(_cd_msg_id)
+            try:
+                _tg_del_msg(_cd_msg_id)
+            except Exception as e:
+                log.warning(f"countdown card delete failed: {e}")
             _cd_msg_id = None
-        _cd_last_sent = 0
+            _cd_last_sent = 0
+            _save_live_msgs()
+        else:
+            _cd_last_sent = 0
         return True
     card = _build_countdown_card()
     now = time.time()
     if card:
         if _cd_msg_id is None:
-            # countdown started -> send the live card once
-            _cd_msg_id = _tg_send_msg(card)
+            # countdown started (or adopted state had no id) -> send once
+            try:
+                mid = _tg_send_msg(card)
+            except Exception as e:
+                log.warning(f"countdown card send failed: {e}")
+                mid = None
+            _cd_msg_id = mid
             _cd_last_sent = now
+            if mid is not None:
+                _save_live_msgs()
         else:
-            with _lock:
-                mfail = _esp32_state.get("mainsFailSinceMs", 0) or 0
-                mdelay = _esp32_state.get("mainsDelayMs", 300000) or 1
-            interval = _cd_interval(mfail, mdelay)
+            interval = _active_cd_interval()
             if now - _cd_last_sent >= interval:
                 # Telegram rejects rapid or identical edits; never resend on a
                 # failed edit (a new message would spam the chat). Just retry
                 # the edit next cycle.
-                _tg_edit_msg(_cd_msg_id, card)
+                try:
+                    _tg_edit_msg(_cd_msg_id, card)
+                except Exception as e:
+                    log.warning(f"countdown card edit failed: {e}")
                 _cd_last_sent = now
         return True
     # countdown over (restored / shutdown / override) -> clean up the card
     if _cd_msg_id is not None:
-        _tg_del_msg(_cd_msg_id)
+        try:
+            _tg_del_msg(_cd_msg_id)
+        except Exception as e:
+            log.warning(f"countdown card cleanup delete failed: {e}")
         _cd_msg_id = None
+        _save_live_msgs()
     _cd_last_sent = 0
     return False
 
@@ -2301,17 +2500,37 @@ def _countdown_tick():
 def _status_live_tick():
     """Edit the /status reply in place while a countdown runs."""
     global _status_msg_id, _status_last_sent
-    if _status_msg_id is None:
+    with _lock:
+        mid = _status_msg_id
+    if mid is None:
         return
     now = time.time()
     if _countdown_active():
-        if now - _status_last_sent >= 5:   # fixed 5s cadence for a live status
-            _tg_edit_msg(_status_msg_id, cmd_status())
-            _status_last_sent = now
+        with _lock:
+            last = _status_last_sent
+        if now - last >= 5:   # fixed 5s cadence for a live status
+            try:
+                _tg_edit_msg(mid, cmd_status())
+            except Exception as e:
+                log.warning(f"status live edit failed: {e}")
+            with _lock:
+                _status_last_sent = now
     else:
         # countdown ended -> one final refresh so the reply is not stale, then stop
-        _tg_edit_msg(_status_msg_id, cmd_status())
-        _status_msg_id = None
+        try:
+            ok = _tg_edit_msg(mid, cmd_status())
+        except Exception as e:
+            log.warning(f"status final edit failed: {e}")
+            ok = False
+        if not ok:
+            try:
+                _tg_del_msg(mid)
+            except Exception as e:
+                log.warning(f"status final cleanup delete failed: {e}")
+        with _lock:
+            _status_msg_id = None
+            _status_last_sent = 0.0
+        _save_live_msgs()
 
 
 def countdown_updater():
@@ -2363,6 +2582,7 @@ def main():
     _load_outage()
     _load_mains_stable()
     _load_pending_conf()
+    _load_live_msgs()
     for _t in ("reconciler", "telegram", "notify", "countdown"):
         _beat(_t)
     _sd_notify("READY=1")

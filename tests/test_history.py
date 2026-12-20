@@ -118,3 +118,33 @@ def test_new_mains_outage_after_open_wan_entry_starts_fresh(pm, wait_for):
     assert hist[-1]["cause"] == "mains", hist
     assert hist[0]["end"] is not None, "wan entry must be closed before new cause"
     assert hist[-1]["start"] >= hist[0]["start"], hist
+
+
+def test_history_multiday_end_timestamp_includes_date(pm):
+    import time as _t
+    start = _t.mktime((2026, 3, 1, 23, 50, 0, 0, 0, -1))
+    end = _t.mktime((2026, 3, 2, 0, 10, 0, 0, 0, -1))
+    same_start = _t.mktime((2026, 3, 3, 11, 0, 0, 0, 0, -1))
+    same_end = _t.mktime((2026, 3, 3, 11, 30, 0, 0, 0, -1))
+    pm._save_history([
+        {"start": start, "end": end, "downtime_sec": 1200,
+         "cause": "mains", "shutdown": False},
+        {"start": same_start, "end": same_end, "downtime_sec": 1800,
+         "cause": "wan", "shutdown": False},
+    ])
+    reply = pm.handle_command("/history", None)
+    assert "03-01 23:50 → 03-02 00:10 (20m 0s)" in reply, reply
+    # same-day end stays compact (no redundant date)
+    assert "03-03 11:00 → 11:30 (30m 0s)" in reply, reply
+
+
+def test_history_malformed_timestamps_do_not_crash(pm):
+    pm._save_history([
+        {"start": "bogus", "end": 123, "downtime_sec": None, "cause": "mains"},
+        {"start": None, "end": None, "cause": "wan"},
+        {"start": 0, "end": "bad", "downtime_sec": 10, "cause": "manual"},
+        {"start": 123, "end": 0, "downtime_sec": 10, "cause": "mains"},
+    ])
+    reply = pm.handle_command("/history", None)
+    assert "Outage History" in reply, reply
+    assert "→" in reply, reply
