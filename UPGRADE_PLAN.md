@@ -319,10 +319,13 @@ GOT=$(curl -sf -m 8 "http://$ESP/state" | python3 -c 'import sys,json;print(json
 | `mains_restored` | critical | countdown cancelled / post-shutdown restore armed |
 | `wan_restored` | critical | internet back after outage, with downtime (fw V7.3+) |
 | `shutdown_mains_start` / `shutdown_wan_start` | critical | timer expired → webhook to node |
+| `shutdown_manual_start` / `shutdown_retry` | critical / warning | manual `/off` commanded / retry re-arm when flags already say down |
 | `shutdown_complete` | info (legacy, pre-V7.2 only) | transitional "Shutdown In Progress" — V7.2+ doesn't emit it; PVE-API "Confirmed Offline" is the sole offline authority (agent ACK ≠ server off: LXCs take minutes) |
-| `wake_sequence_start` | critical | settle → WOL begins (neutral wording — no "power is back"; verifies nothing, only `online_confirmed` triggers PVE verify to avoid duplicate "Confirmed Online") |
-| `wol_rexmitted` | warning | Proxmox not up, re-sending (attempt n/5) |
-| `wake_failed` | critical | 5 WOL attempts exhausted |
+| `wake_sequence_start` | critical | wake requested; waiting for power to settle (no WOL sent yet — "Preparing to Wake"; verifies nothing, only `online_confirmed` triggers PVE verify to avoid duplicate "Confirmed Online") |
+| `wol_dispatched` | warning | settle/strict wait complete → initial WOL burst actually sent |
+| `wake_aborted` | warning | strict-wait abort because mains fell again; no signal sent |
+| `wol_rexmitted` | warning | Proxmox not up, re-sending (re-send n of 5 after initial burst) |
+| `wake_failed` | critical | initial WOL burst + 5 re-sends exhausted |
 | `esp_booted` (+reset reason) | info | boot |
 | `event_log_gap` | warning | reconciler seq jump |
 | `sensor_blind` / `sensor_back` | warning/info | WiFi/ESP32 unreachable ≥45s |
