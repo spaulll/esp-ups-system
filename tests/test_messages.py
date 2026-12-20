@@ -47,6 +47,10 @@ TAXONOMY_SNAPSHOTS = {
     "shutdown_manual_start": ("critical", [
         ({}, "🔴 <b>Shutting Down — Manual</b>\n\nYou asked for shutdown. Server going down now.\n\nUse /on to wake it later."),
     ]),
+    "shutdown_retry": ("warning", [
+        ({}, "🔁 <b>Shutdown Retry</b>\n\nNo shutdown acknowledgement yet — retrying the request. Confirmation follows when it's actually offline."),
+        ({"data": "trigger=manual"}, "🔁 <b>Shutdown Retry</b>\n\nNo shutdown acknowledgement yet — retrying the request. Confirmation follows when it's actually offline."),
+    ]),
     "shutdown_webhook_ok": ("info", [
         ({}, "✅ Shutdown request accepted by the server."),
     ]),

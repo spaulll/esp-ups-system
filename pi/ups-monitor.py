@@ -139,6 +139,11 @@ _STABLE_SKEW_SEC = 30
 _wan_confirmed = False
 _wan_pending = None
 
+# Guards against duplicate PVE offline verification when a retry event and a
+# fresh shutdown_*_start race (or replay in the same reconcile batch).
+OFFLINE_VERIFY_DEDUPE_SEC = 30
+_offline_verify_at = 0.0
+
 # notification engine
 _notify_queue = []          # list of (event_key, class, payload_dict)
 _notify_lock  = threading.Lock()
@@ -748,6 +753,11 @@ EVENT_TAXONOMY = {
     "shutdown_manual_start": (
         "critical",
         lambda d: "🔴 <b>Shutting Down — Manual</b>\n\nYou asked for shutdown. Server going down now.\n\nUse /on to wake it later."),
+    "shutdown_retry": (
+        "warning",
+        lambda d: "🔁 <b>Shutdown Retry</b>\n\nNo shutdown acknowledgement yet"
+                  " — retrying the request. Confirmation follows when it's"
+                  " actually offline."),
     "shutdown_webhook_ok": (
         # Dropped in process_event (never notified) — agent ACK noise.
         # Kept here so the taxonomy stays exhaustive for old firmware.
@@ -893,6 +903,17 @@ def _fmt_downtime_span(d):
 # online_confirmed verification (two "Confirmed Online" for one wake).
 VERIFY_OFFLINE = {"shutdown_mains_start", "shutdown_wan_start", "shutdown_manual_start"}
 VERIFY_ONLINE  = {"online_confirmed"}
+
+
+def _schedule_offline_verify(label):
+    """Start one PVE offline verification, deduped across retry/start races."""
+    global _offline_verify_at
+    now = time.time()
+    if now - _offline_verify_at < OFFLINE_VERIFY_DEDUPE_SEC:
+        log.debug(f"skipping duplicate offline verification ({label})")
+        return
+    _offline_verify_at = now
+    pve_verify(expect_up=False, label=label)
 
 # ===================== NOTIFICATION ENGINE =====================
 def notify_event(event, klass, text):
@@ -1227,7 +1248,7 @@ def _handle_wan_down(seq, data):
 
 
 def process_event(evt, seq, data):
-    global _last_seq, _wan_confirmed
+    global _last_seq, _wan_confirmed, _offline_verify_at
     global _last_mains_down_at, _last_mains_downtime_sec
     # Dropped noise: the agent ACK ("Shutdown request accepted") adds no
     # information — the "Shutting Down" command + PVE "Confirmed Offline"
@@ -1302,6 +1323,7 @@ def process_event(evt, seq, data):
         # Single online voice: the ESP's own liveness message would double
         # the PVE-verified confirmation minutes later. Verify (which notifies)
         # is enough — "Waking..." + "Confirmed Online" tells the story.
+        _offline_verify_at = 0.0   # recovered: future shutdowns verify fresh
         pve_verify(expect_up=True, label=evt)
         return
     if evt == "mains_down":
@@ -1312,7 +1334,11 @@ def process_event(evt, seq, data):
         _bump_counter("shutdowns")
     notify_event(evt, klass, fmt(data))
     if evt in VERIFY_OFFLINE:
-        pve_verify(expect_up=False, label=evt)
+        _schedule_offline_verify(evt)
+    elif evt == "shutdown_retry":
+        # Firmware /off retry path re-arms the webhook without emitting a
+        # fresh shutdown_*_start; still verify offline with the manual reason.
+        _schedule_offline_verify("shutdown_manual_start")
 
 def reconcile_once():
     global _last_seq, _sensor_dead_since, _esp_state_ts, _sensor_blind_announced

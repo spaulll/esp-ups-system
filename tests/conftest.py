@@ -240,6 +240,7 @@ def _clean(pm, tmp_path):
     pm._last_mains_downtime_sec = None
     pm._wan_confirmed = False
     pm._wan_pending = None
+    pm._offline_verify_at = 0.0
     pm._sensor_dead_since = None
     pm._sensor_blind_announced = False
     pm._daily_counters = {"date": pm._today(), "mains_down": 0,

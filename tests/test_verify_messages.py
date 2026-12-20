@@ -172,6 +172,35 @@ def test_offline_verify_uses_human_reason(pm, wait_for):
     assert "Mains power was down for more than 5 min" in msg, msg
 
 
+def test_shutdown_retry_verifies_offline_with_manual_reason(pm, wait_for, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pm, "pve_verify", lambda **kw: calls.append(kw))
+    pm.process_event("shutdown_retry", 1,
+                     {"event": "shutdown_retry", "data": "trigger=manual"})
+    assert calls == [{"expect_up": False, "label": "shutdown_manual_start"}], calls
+    assert wait_for(lambda: any("Shutdown Retry" in d[1]
+                                for d in pm.delivered if d[0] == "tg")), pm.delivered
+    # Retry must not fabricate an outage history entry or bump shutdown count.
+    assert pm._load_history() == []
+    assert pm._daily_counters["shutdowns"] == 0
+
+
+def test_shutdown_retry_and_fresh_start_verify_once(pm, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pm, "pve_verify", lambda **kw: calls.append(kw))
+    pm.process_event("shutdown_retry", 1,
+                     {"event": "shutdown_retry", "data": "trigger=manual"})
+    pm.process_event("shutdown_manual_start", 2,
+                     {"event": "shutdown_manual_start"})
+    assert calls == [{"expect_up": False, "label": "shutdown_manual_start"}], calls
+    # Online confirmation re-arms verification for a later incident.
+    pm.process_event("online_confirmed", 3, {"event": "online_confirmed"})
+    pm.process_event("shutdown_mains_start", 4,
+                     {"event": "shutdown_mains_start"})
+    offline = [c for c in calls if c.get("expect_up") is False]
+    assert offline[-1] == {"expect_up": False, "label": "shutdown_mains_start"}, calls
+
+
 def test_online_verify_hides_fresh_uptime_shows_outage(pm, wait_for):
     pm._last_mains_down_at = time.time() - 400
     pm._pve_probe = lambda: ("up", 30, "0m")
