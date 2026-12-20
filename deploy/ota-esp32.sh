@@ -47,17 +47,7 @@ pio run -d "$TMP/firmware"
 
 echo "==> 3. Pre-flight: reachable + idle (never OTA mid-incident)"
 curl -sf -m 5 "http://$ESP/state" -o "$TMP/state.json"
-python3 - "$TMP/state.json" <<'EOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-flags = ("sdMains", "sdWAN", "sdManual")
-if all(k in d for k in flags + ("mainsFailSinceMs",)):
-    assert not (d["sdMains"] or d["sdWAN"] or d["sdManual"]), "shutdown flag set!"
-    assert d["mainsFailSinceMs"] == 0, "countdown running!"
-    print("pre-flight OK")
-else:
-    print("v1 firmware detected — pre-flight limited (v2 fields missing); continuing")
-EOF
+python3 scripts/ota_preflight.py "$TMP/state.json"
 
 echo "==> 4. OTA push"
 pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
