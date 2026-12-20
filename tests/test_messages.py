@@ -54,11 +54,12 @@ TAXONOMY_SNAPSHOTS = {
     "shutdown_webhook_ok": ("info", [
         ({}, "✅ Shutdown request accepted by the server."),
     ]),
-    "shutdown_webhook_failed": ("warning", [
+    "shutdown_webhook_failed": ("info", [
         ({}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer — retrying."),
-        ({"data": "attempt=1"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer (attempt attempt=1) — retrying."),
-        ({"data": "attempt=3"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer (attempt attempt=3) — retrying."),
-        ({"data": "attempt=6"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer (attempt attempt=6) — retrying."),
+        ({"data": "attempt=1"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer on attempt 1 of 6 — retrying."),
+        ({"data": "attempt=3"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer on attempt 3 of 6 — retrying."),
+        ({"data": "attempt=6"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer on attempt 6 of 6 — giving up."),
+        ({"data": "garbage<&>"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer — retrying."),
     ]),
     "shutdown_complete": ("info", [
         ({}, "🔄 <b>Shutdown In Progress</b>\n\nThe server acknowledged the shutdown request and is powering off. This can take a few minutes — confirmation follows when it's actually offline."),
@@ -106,13 +107,16 @@ TAXONOMY_SNAPSHOTS = {
     ]),
     "mains_delay_set": ("info", [
         ({}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits the new delay after power loss."),
-        ({"data": "12min"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12min after power loss."),
+        ({"data": "12min"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12 minutes after power loss."),
         ({"data": "mins=18"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 18 minutes after power loss."),
+        ({"data": "12 min"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12 minutes after power loss."),
+        ({"data": "12"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12 minutes after power loss."),
     ]),
     "wan_timeout_set": ("info", [
         ({}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits the new delay."),
-        ({"data": "15min"}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits 15min."),
+        ({"data": "15min"}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits 15 minutes."),
         ({"data": "mins=15"}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits 15 minutes."),
+        ({"data": "1"}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits 1 minute."),
     ]),
 }
 
@@ -161,8 +165,10 @@ def test_event_message_escaping_snapshot(pm, event, payload, expected):
 
 @pytest.mark.parametrize("raw,expected", [
     ("mins=18", "18 minutes"),
-    ("12min", "12min"),
-    ("12 min", "12 min"),
+    ("mins = 7", "7 minutes"),
+    ("12min", "12 minutes"),
+    ("12 min", "12 minutes"),
+    ("12 minutes", "12 minutes"),
     ("12", "12 minutes"),
     ("1", "1 minute"),
     (" 8 ", "8 minutes"),

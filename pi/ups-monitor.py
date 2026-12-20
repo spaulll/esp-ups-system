@@ -853,10 +853,10 @@ EVENT_TAXONOMY = {
         "info",
         lambda d: "✅ Shutdown request accepted by the server."),
     "shutdown_webhook_failed": (
-        "warning",
-        lambda d: "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer"
-                  + (f" (attempt {d.get('data') or '?'})" if d.get('data') else "")
-                  + " — retrying."),
+        # Coalesced info: intermediate retries shouldn't spam 5 immediate
+        # alerts; webhook_gave_up stays critical/immediate for the final word.
+        "info",
+        lambda d: _fmt_shutdown_webhook_failed(d.get("data"))),
     "shutdown_complete": (
         # Legacy (pre-V7.2 firmware emitted this on webhook ACK, i.e.
         # "shutdown initiated" — not "server off"). Kept so old firmware
@@ -944,12 +944,45 @@ def _plain_reset(reason):
 
 
 def _parse_mins(data):
-    """'mins=18' -> '18 minutes'."""
-    try:
-        n = int(str(data).split("=")[-1].strip())
+    """'mins=18' / '12min' / '12 min' / '12' -> '18 minutes'.
+
+    Anything non-numeric stays verbatim (escaped later) rather than crashing
+    the taxonomy formatter.
+    """
+    s = str(data).strip()
+    m = re.fullmatch(r"(?:mins\s*=\s*)?(\d+)(?:\s*min(?:ute)?s?)?", s, re.I)
+    if m:
+        n = int(m.group(1))
         return f"{n} minute{'s' if n != 1 else ''}"
-    except (TypeError, ValueError):
-        return str(data)
+    return str(data)
+
+
+MAX_WEBHOOK_RETRY = 6
+
+
+def _parse_webhook_attempt(data):
+    """'attempt=3' -> int 3; malformed -> None (never leak raw field)."""
+    try:
+        raw = str(data).strip().split("=", 1)[-1].strip()
+        n = int(raw)
+        if 1 <= n <= 1000:
+            return n
+    except Exception:
+        pass
+    return None
+
+
+def _fmt_shutdown_webhook_failed(data):
+    n = _parse_webhook_attempt(data)
+    if n is None:
+        body = "Server didn't answer — retrying."
+    elif n >= MAX_WEBHOOK_RETRY:
+        body = (f"Server didn't answer on attempt {n} of {MAX_WEBHOOK_RETRY}"
+                " — giving up.")
+    else:
+        body = (f"Server didn't answer on attempt {n} of {MAX_WEBHOOK_RETRY}"
+                " — retrying.")
+    return f"⚠️ <b>Shutdown Not Acknowledged</b>\n\n{body}"
 
 
 def _parse_blip(data):
@@ -1107,7 +1140,7 @@ def _tg_del_msg(message_id):
         return False
 
 def _strip_html(text):
-    text = re.sub(r"</?(b|i|u|s|code|pre|a)[^>]*>", "", text)
+    text = re.sub(r"</?(?:b|i|u|s|code|pre|a)(?:\s[^>]*)?>", "", text)
     return html.unescape(text)
 
 
@@ -1130,11 +1163,81 @@ def _tg_sanitize(text):
     return "".join(out)
 
 
+def _utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+_TG_TOKEN_RE = re.compile(
+    r"</?[a-zA-Z][^>]*>|&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z]+);|.", re.S)
+_TG_TAG_RE = re.compile(r"</?\s*([a-zA-Z][a-zA-Z0-9]*)")
+
+
 def _truncate_tg(text, limit=4000):
-    """Telegram rejects messages > 4096 chars; keep accepted copies whole."""
-    if len(text) <= limit:
+    """Truncate safely for Telegram (<=4096 UTF-16 units; default 4000).
+
+    Never splits an HTML tag or entity. If truncation lands inside open
+    formatting tags, closes them after the ellipsis so the result is valid
+    Telegram HTML. Cost is measured in UTF-16 code units so even emoji-heavy
+    messages stay within Telegram's actual limit.
+    """
+    try:
+        limit = max(1, min(int(limit), 4096))
+    except Exception:
+        limit = 4000
+    if _utf16_len(text) <= limit:
         return text
-    return text[:limit - 1] + "…"
+    ell = "…"
+    if limit <= _utf16_len(ell):
+        return text[:max(0, limit)]
+    budget = limit - _utf16_len(ell)
+    out = []
+    used = 0
+    stack = []
+
+    def closer_cost(st):
+        return sum(_utf16_len(f"</{t}>") for t in reversed(st))
+
+    for m in _TG_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        cost = _utf16_len(tok)
+        tm = _TG_TAG_RE.match(tok)
+        if tm:
+            name = tm.group(1).lower()
+            closing = tok.startswith("</")
+            if closing:
+                new_stack = list(stack)
+                if name in new_stack:
+                    # pop nearest matching open tag
+                    for i in range(len(new_stack) - 1, -1, -1):
+                        if new_stack[i] == name:
+                            new_stack.pop(i)
+                            break
+                if used + cost + closer_cost(new_stack) <= budget:
+                    out.append(tok)
+                    used += cost
+                    stack = new_stack
+                else:
+                    break
+            else:
+                new_stack = stack + [name]
+                if used + cost + closer_cost(new_stack) <= budget:
+                    out.append(tok)
+                    used += cost
+                    stack = new_stack
+                else:
+                    break
+            continue
+        if used + cost + closer_cost(stack) <= budget:
+            out.append(tok)
+            used += cost
+        else:
+            break
+    closers = "".join(f"</{t}>" for t in reversed(stack))
+    result = "".join(out) + ell + closers
+    if _utf16_len(result) > limit:
+        # Extremely tight custom limit: drop ellipsis before exceeding limit.
+        result = "".join(out) + closers
+    return result
 
 def _ntfy_send(text, urgent=False, tg_failed=False):
     body = _strip_html(text)
@@ -1763,9 +1866,12 @@ def cmd_status():
 def cmd_diag():
     with _lock:
         s = dict(_esp32_state)
+        sensor_blind = _sensor_dead_since is not None
     counters = _counters_current()
     prox_status, _, prox_up = _pve_probe()
     header = f"🔧 <b>Diagnostics</b> · <i>{time.strftime('%H:%M:%S')}</i>\n────"
+    if sensor_blind:
+        header += "\n⚠️ <b>Sensor unreachable</b> — data below may be stale"
     lines = [header]
     if not s:
         lines.append("\n⚠️ <b>Sensor offline</b>\n\nNo live data available right now.")
@@ -1790,10 +1896,23 @@ def cmd_diag():
             age = fmt_downtime(stable_ms // 1000)
         else:
             age = "unknown"
-        lines.append(f"🟢 <b>Mains</b>   {'UP' if s.get('mainsUp') else 'DOWN'} · last change {age}")
-        lines.append(f"🟢 <b>WAN</b>     {'UP' if s.get('wanUp') else 'DOWN'}" + (" · checking…" if (not s.get("wanUp") and s.get("wanSuspect") and not s.get("sdWAN")) else ""))
+        # Status-dependent icons: never green on a DOWN row; sensor-blind
+        # cached values are yellow (stale unknown) with the banner above.
+        mains_up = bool(s.get('mainsUp'))
+        wan_up = bool(s.get('wanUp'))
+        mains_icon = "🟡" if sensor_blind else ("🟢" if mains_up else "🔴")
+        wan_icon = "🟡" if sensor_blind else ("🟢" if wan_up else "🔴")
+        node_icon = {"up": "🟢", "down": "🔴", "unknown": "🟡"}[prox_status]
         node_word = {"up": "ONLINE", "down": "OFFLINE", "unknown": "UNAVAILABLE"}[prox_status]
-        lines.append(f"🟢 <b>Node</b>    {node_word}" + (f" · {prox_up}" if prox_status == "up" else ""))
+        stale_note = " (cached)" if sensor_blind else ""
+        lines.append(f"{mains_icon} <b>Mains</b>   "
+                     f"{'UP' if mains_up else 'DOWN'}{stale_note} · last change {age}")
+        wan_line = f"{wan_icon} <b>WAN</b>     {'UP' if wan_up else 'DOWN'}{stale_note}"
+        if not wan_up and s.get("wanSuspect") and not s.get("sdWAN"):
+            wan_line += " · checking…"
+        lines.append(wan_line)
+        lines.append(f"{node_icon} <b>Node</b>    {node_word}"
+                     + (f" · {prox_up}" if prox_status == "up" else ""))
         lines.append("────")
         lines.append(f"⏱ <b>Delays</b>  mains {s.get('mainsDelayMs', 300000) // 60000}m · wan {s.get('wanTimeoutMs', 600000) // 60000}m")
         flags = []
@@ -2022,7 +2141,9 @@ def cmd_missed():
         text = _strip_html(str(e.get("text", ""))).replace("\n", " ")
         if len(text) > 160:
             text = text[:160] + "…"
-        lines.append(f"• <code>{ts}</code> {html.escape(text)}")
+        # No pre-escaping here: _deliver -> _tg_send -> _tg_sanitize escapes
+        # exactly once; double-escaping made &amp; / &#x27; show literally.
+        lines.append(f"• <code>{ts}</code> {text}")
     return "\n".join(lines)
 
 

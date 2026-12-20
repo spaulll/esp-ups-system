@@ -195,3 +195,25 @@ def test_wake_start_does_not_trigger_duplicate_online_verify(pm):
     two 'Confirmed Online' messages for one wake. Only online_confirmed may."""
     assert "wake_sequence_start" not in pm.VERIFY_ONLINE, pm.VERIFY_ONLINE
     assert "online_confirmed" in pm.VERIFY_ONLINE, pm.VERIFY_ONLINE
+
+
+def test_shutdown_webhook_failed_is_coalesced_info_and_honest_on_final(pm):
+    """Repeated webhook retries must not spam immediate warnings; the final
+    attempt says giving up (no 'retrying') and webhook_gave_up stays critical."""
+    klass, fmt = pm.EVENT_TAXONOMY["shutdown_webhook_failed"]
+    assert klass == "info", f"intermediate retries must coalesce, got {klass}"
+    mid = fmt({"data": "attempt=3"})
+    assert "attempt 3 of 6" in mid and "retrying" in mid, mid
+    assert "attempt=" not in mid, mid
+    final = fmt({"data": "attempt=6"})
+    assert "attempt 6 of 6" in final and "giving up" in final, final
+    assert "retrying" not in final.lower(), final
+    assert pm.EVENT_TAXONOMY["webhook_gave_up"][0] == "critical"
+    assert pm.EVENT_TAXONOMY["webhook_gave_up"][1]({}) == (
+        "🚨 <b>Shutdown Couldn't Be Confirmed</b>\n\nThe server never acknowledged"
+        " after 6 tries. It may already be off, or the shutdown service is down."
+        " The wake-up logic stays armed.")
+    pm.process_event("shutdown_webhook_failed", 1,
+                     {"event": "shutdown_webhook_failed", "data": "attempt=1"})
+    time.sleep(0.3)
+    assert pm.delivered == [], f"intermediate retry should coalesce: {pm.delivered}"
