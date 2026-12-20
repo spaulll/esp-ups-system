@@ -11,6 +11,7 @@ The ESP32 is the single source of truth. This process:
 Self-contained: deploy-pi.sh injects creds into the pushed copy at deploy
 time. The Pi has no .env and no EnvironmentFile — creds are embedded here.
 """
+import errno
 import html
 import json
 import logging
@@ -104,6 +105,7 @@ if TG_PROXY and TG_PROXY.startswith("socks"):
 _lock        = threading.Lock()
 _esp32_state = {}
 _last_seq    = 0
+_seq_loaded  = False   # True only when a valid on-disk sequence was loaded
 _sensor_dead_since = None
 # True once a sensor_blind has actually been announced for the current
 # outage. A single missed /state poll arms _sensor_dead_since but stays
@@ -283,21 +285,72 @@ def _load_live_msgs():
         _cd_last_sent = 0.0
         _status_last_sent = 0.0
 
+def _safe_nonneg_int(value):
+    """Best-effort non-negative int from persisted JSON; None if malformed."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        n = value
+    elif isinstance(value, float):
+        if not (value == value) or value in (float("inf"), float("-inf")):
+            return None
+        if not value.is_integer():
+            return None
+        n = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or not re.fullmatch(r"\+?\d+", text):
+            return None
+        try:
+            n = int(text)
+        except Exception:
+            return None
+    else:
+        return None
+    return n if n >= 0 else None
+
+
 def _load_seq():
-    global _last_seq
-    _last_seq = int(_load_json(SEQ_FILE, {"seq": 0}).get("seq", 0))
+    """Load last processed ESP seq; corrupt/wrong-shape -> 0 (unseeded)."""
+    global _last_seq, _seq_loaded
+    data = _load_json(SEQ_FILE, None)
+    seq = _safe_nonneg_int(data.get("seq")) if isinstance(data, dict) else None
+    if seq is None:
+        _last_seq = 0
+        _seq_loaded = False
+    else:
+        _last_seq = seq
+        _seq_loaded = True
+
 
 def _save_seq():
+    global _seq_loaded
+    _seq_loaded = True
     _save_json(SEQ_FILE, {"seq": _last_seq})
 
+
 def _load_tg_offset():
-    return int(_load_json(TG_OFFSET, {"offset": 0}).get("offset", 0))
+    data = _load_json(TG_OFFSET, None)
+    offset = (_safe_nonneg_int(data.get("offset"))
+              if isinstance(data, dict) else None)
+    return 0 if offset is None else offset
+
 
 def _save_tg_offset(offset):
     _save_json(TG_OFFSET, {"offset": offset})
 
+
 def _load_missed():
-    return _load_json(MISSED_FILE, {"missed": []})
+    """Missed-notification ledger; malformed shapes reset to empty."""
+    data = _load_json(MISSED_FILE, None)
+    if not isinstance(data, dict):
+        return {"missed": []}
+    entries = data.get("missed")
+    if not isinstance(entries, list):
+        return {"missed": []}
+    clean = [e for e in entries if isinstance(e, dict)]
+    return {"missed": clean[-50:]}
+
 
 def _append_missed(entry):
     data = _load_missed()
@@ -322,8 +375,12 @@ def _counters_current():
 def _load_counters():
     global _daily_counters
     data = _load_json(COUNTERS_FILE, None)
-    if data and data.get("date") == _today():
-        _daily_counters = data
+    if isinstance(data, dict) and data.get("date") == _today():
+        def _ct(key):
+            n = _safe_nonneg_int(data.get(key))
+            return n if n is not None else 0
+        _daily_counters = {"date": _today(), "mains_down": _ct("mains_down"),
+                           "shutdowns": _ct("shutdowns"), "blips": _ct("blips")}
     else:
         _daily_counters = {"date": _today(), "mains_down": 0, "shutdowns": 0, "blips": 0}
 
@@ -418,13 +475,45 @@ def _https_get_insecure(host, port, path, timeout=5, headers=None):
         conn.close()
 
 # ===================== PVE / PROXMOX =====================
+_PVE_DOWN_ERRNOS = {
+    errno.ECONNREFUSED, errno.ETIMEDOUT, errno.ENETUNREACH,
+    errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN,
+}
+
+
+def _pve_error_means_down(exc):
+    """True only for connection-refused/timeout/no-route-style errors.
+
+    SSL/certificate failures, protocol errors, resets/aborts and generic
+    HTTP exceptions mean the API is unhappy — never proof the node is off.
+    """
+    if isinstance(exc, ssl.SSLError):
+        return False
+    if isinstance(exc, (ConnectionRefusedError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, ConnectionError):
+        # Reset/aborted/broken-pipe: unknown, not proof of "Confirmed Offline".
+        return False
+    if isinstance(exc, OSError):
+        code = getattr(exc, "errno", None)
+        if code in _PVE_DOWN_ERRNOS:
+            return True
+        if code is None:
+            # e.g. plain OSError("no route") without an errno attached
+            msg = str(exc).lower()
+            return any(k in msg for k in ("no route", "unreachable", "timed out"))
+        return False
+    return False
+
+
 def _pve_probe():
     """Returns (status, uptime_sec, uptime_str); status ∈ up/down/unknown.
 
     API-only, never TCP-only. 'down' only when the API is unreachable in
     ways that mean the node is powered off (connection refused / timeout /
-    no route). HTTP 401/5xx and garbage responses are 'unknown' — the node
-    may well be up and the API just unhappy.
+    no route). HTTP 401/403/5xx, SSL/protocol errors, connection resets and
+    garbage responses are 'unknown' — the node may well be up and the API
+    just unhappy.
     """
     try:
         path = f"/api2/json/nodes/{PROXMOX_NODE}/status"
@@ -440,14 +529,11 @@ def _pve_probe():
         if status in (401, 403):
             return "unknown", None, "Unauthorized"
         return "unknown", None, "Unavailable"
-    except (ConnectionRefusedError, socket.timeout, TimeoutError) as e:
-        log.debug(f"pve probe: node unreachable ({e})")
-        return "down", None, "Offline"
-    except OSError as e:
-        log.debug(f"pve probe failed: {e}")
-        return "down", None, "Offline"
     except Exception as e:
-        log.debug(f"pve probe failed: {e}")
+        if _pve_error_means_down(e):
+            log.debug(f"pve probe: node unreachable ({e})")
+            return "down", None, "Offline"
+        log.debug(f"pve probe: unknown failure ({e})")
         return "unknown", None, "Unavailable"
 
 def fmt_uptime(secs):
@@ -549,17 +635,27 @@ def _remember_outage(evt, data):
 def _load_outage():
     """Restore outage timing after a Pi restart (missing/corrupt -> blank)."""
     global _last_mains_down_at, _last_mains_downtime_sec
-    data = _load_json(OUTAGE_FILE, {})
-    _last_mains_down_at = data.get("down_at")
-    _last_mains_downtime_sec = data.get("downtime_sec")
-    try:
-        if _last_mains_down_at is not None and float(_last_mains_down_at) > time.time():
-            _last_mains_down_at = None
-        if _last_mains_downtime_sec is not None and int(_last_mains_downtime_sec) < 0:
-            _last_mains_downtime_sec = None
-    except Exception:
-        _last_mains_down_at = None
-        _last_mains_downtime_sec = None
+    _last_mains_down_at = None
+    _last_mains_downtime_sec = None
+    data = _load_json(OUTAGE_FILE, None)
+    if not isinstance(data, dict):
+        return
+    raw_at = data.get("down_at")
+    if raw_at is not None and not isinstance(raw_at, bool):
+        try:
+            at = float(raw_at)
+            if 0 < at <= time.time():
+                _last_mains_down_at = at
+        except Exception:
+            pass
+    raw_sec = data.get("downtime_sec")
+    if raw_sec is not None and not isinstance(raw_sec, bool):
+        try:
+            sec = int(raw_sec)
+            if sec >= 0:
+                _last_mains_downtime_sec = sec
+        except Exception:
+            pass
 
 
 def _save_outage():
@@ -669,7 +765,9 @@ def _track_mains_stable_from_esp(state):
 # ===================== OUTAGE HISTORY (last-N, persisted) =====================
 def _load_history():
     data = _load_json(HISTORY_FILE, [])
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict)][-HISTORY_MAX:]
 
 
 def _save_history(entries):
@@ -1565,7 +1663,7 @@ def _handle_wan_down(seq, data):
 
 
 def process_event(evt, seq, data):
-    global _last_seq, _wan_confirmed, _offline_verify_at
+    global _last_seq, _seq_loaded, _wan_confirmed, _offline_verify_at
     global _last_mains_down_at, _last_mains_downtime_sec
     # Dropped noise: the agent ACK ("Shutdown request accepted") adds no
     # information — the "Shutting Down" command + PVE "Confirmed Offline"
@@ -1658,7 +1756,7 @@ def process_event(evt, seq, data):
         _schedule_offline_verify("shutdown_manual_start")
 
 def reconcile_once():
-    global _last_seq, _sensor_dead_since, _esp_state_ts, _sensor_blind_announced
+    global _last_seq, _seq_loaded, _sensor_dead_since, _esp_state_ts, _sensor_blind_announced
     try:
         _reconcile_once()
     except Exception:
@@ -1669,7 +1767,7 @@ def reconcile_once():
 
 
 def _reconcile_once():
-    global _last_seq, _sensor_dead_since, _esp_state_ts, _sensor_blind_announced
+    global _last_seq, _seq_loaded, _sensor_dead_since, _esp_state_ts, _sensor_blind_announced
     with _reconcile_lock:
         state = _esp_state()
         if state is not None:
@@ -1693,11 +1791,16 @@ def _reconcile_once():
             if announced:
                 notify_event("sensor_back", "info",
                              "🟢 <b>Sensor Back</b>\n\nESP32 reachable again — monitoring resumed.")
-            # First-ever run: seed from the ESP's current seq so we never
-            # replay the ring buffer's stale history as fresh alerts.
-            if not os.path.exists(SEQ_FILE) and not state.get("seq", 0) == 0:
-                _last_seq = int(state.get("seq", 0))
-                _save_seq()
+            # First-ever run (or corrupt/empty seq file): seed from the
+            # ESP's current seq so we never replay ring buffer history as
+            # fresh alerts. A valid on-disk seq (even 0) means seeded.
+            if not _seq_loaded:
+                esp_seq_state = _safe_nonneg_int(state.get("seq"))
+                if esp_seq_state:
+                    _last_seq = esp_seq_state
+                    _save_seq()
+                elif esp_seq_state == 0:
+                    _seq_loaded = True
         else:
             now = time.time()
             if _sensor_dead_since is None:
@@ -1870,11 +1973,13 @@ def cmd_status():
         ts = _esp_state_ts
         sensor_blind = _sensor_dead_since is not None
     counters = _counters_current()
-    prox_status, _, prox_up = _pve_probe()
     header = f"⚡ <b>UPS Monitor</b> · <i>{time.strftime('%H:%M:%S')}</i>\n────"
 
     if not s:
+        # Fast path: an offline sensor must answer immediately, never wait on
+        # a PVE probe timeout just to report we have no sensor data.
         return header + "\n\n⚠️ <b>Sensor offline</b>\n\nNo live data available right now."
+    prox_status, _, prox_up = _pve_probe()
     if sensor_blind:
         header += "\n⚠️ <b>Sensor unreachable</b> — data below may be stale"
     mains = s.get("mainsUp", False)
@@ -1964,6 +2069,7 @@ def cmd_status():
 
 
 def cmd_diag():
+    """Technical diagnostics; performs a live PVE probe (up to PVE_TIMEOUT)."""
     with _lock:
         s = dict(_esp32_state)
         sensor_blind = _sensor_dead_since is not None
@@ -2107,6 +2213,8 @@ def _tg_poll():
     offset = _load_tg_offset()
     while True:
         _beat("telegram")
+        if not _commands_registered:
+            _ensure_commands_registered()
         try:
             data = _tg_get("getUpdates", {"timeout": TG_POLL_TIMEOUT, "offset": offset + 1})
             if not data.get("ok"):
@@ -2345,12 +2453,34 @@ def handle_command(cmd, arg):
     return ("Available: /status /diag /on /off /missed /history "
             "/mainsdelay [1-720|reset] /wantimeout [5-120|reset]")
 
+COMMANDS_REGISTER_RETRY_SEC = 300
+_commands_registered = False
+_commands_register_retry_at = 0.0
+
+
+def _ensure_commands_registered(force=False):
+    """Register the bot menu; retry periodically without blocking polling."""
+    global _commands_registered, _commands_register_retry_at
+    if _commands_registered:
+        return True
+    now = time.time()
+    if not force and now < _commands_register_retry_at:
+        return False
+    _commands_register_retry_at = now + COMMANDS_REGISTER_RETRY_SEC
+    try:
+        if register_commands():
+            _commands_registered = True
+            log.info("bot commands registered with Telegram")
+            return True
+    except Exception as e:
+        log.warning(f"register commands raised: {e}")
+    return False
+
+
 def telegram_loop():
     log.info("telegram loop started")
-    if register_commands():
-        log.info("bot commands registered with Telegram")
-    else:
-        log.warning("could not register bot commands — menu may be missing")
+    if not _ensure_commands_registered(force=True):
+        log.warning("could not register bot commands — will retry; menu may be missing")
     _tg_poll()
 
 

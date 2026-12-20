@@ -234,6 +234,9 @@ def _clean(pm, tmp_path):
     pm._esp32_state.clear()
     pm._esp_state_ts = 0.0
     pm._last_seq = 0
+    pm._seq_loaded = False
+    pm._commands_registered = False
+    pm._commands_register_retry_at = 0.0
     pm._mains_last_change = None
     pm._mains_last_src = None
     pm._last_mains_down_at = None

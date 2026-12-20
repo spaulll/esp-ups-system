@@ -9,6 +9,7 @@ These tests are fully self-contained: they load a pristine copy of the Pi
 module (the session-scoped `pm` is mutated by other test files, which would
 make classifier tests order-dependent).
 """
+import errno
 import json
 import socket
 import types
@@ -78,3 +79,54 @@ def test_probe_other_network_errors_are_down(probe_mod, exc):
     probe_mod._https_get_insecure = raise_it
     status, _, _ = probe_mod._pve_probe()
     assert status == "down"
+
+
+def test_probe_ssl_errors_are_unknown_not_down(probe_mod):
+    import ssl
+    for exc in (ssl.SSLError("ssl handshake failed"),
+                ssl.SSLCertVerificationError("certificate verify failed"),
+                ssl.SSLEOFError("eof")):
+        def raise_it(*a, **k):
+            raise exc
+        probe_mod._https_get_insecure = raise_it
+        status, _, _ = probe_mod._pve_probe()
+        assert status == "unknown", f"{type(exc).__name__} must not be 'down'"
+
+
+def test_probe_connection_reset_and_protocol_errors_are_unknown(probe_mod):
+    import errno
+    import http.client
+    for exc in (ConnectionResetError("reset"),
+                ConnectionAbortedError("aborted"),
+                BrokenPipeError("pipe"),
+                http.client.RemoteDisconnected("remote closed"),
+                http.client.BadStatusLine("bad status"),
+                http.client.HTTPException("protocol"),
+                OSError(errno.EPROTO, "protocol error"),
+                OSError(errno.ECONNRESET, "reset")):
+        def raise_it(*a, **k):
+            raise exc
+        probe_mod._https_get_insecure = raise_it
+        status, _, _ = probe_mod._pve_probe()
+        assert status == "unknown", f"{exc!r} must not be 'down'"
+
+
+@pytest.mark.parametrize("exc", [
+    OSError(errno.ENETUNREACH, "network unreachable"),
+    OSError(errno.EHOSTUNREACH, "host unreachable"),
+    OSError(errno.ENETDOWN, "network down"),
+    OSError(errno.ETIMEDOUT, "timed out"),
+    ConnectionRefusedError(),
+])
+def test_probe_no_route_style_errors_stay_down(probe_mod, exc):
+    def raise_it(*a, **k):
+        raise exc
+    probe_mod._https_get_insecure = raise_it
+    status, _, label = probe_mod._pve_probe()
+    assert status == "down" and label == "Offline"
+
+
+def test_probe_403_is_unknown(probe_mod):
+    probe_mod._https_get_insecure = lambda *a, **k: (403, "forbidden")
+    status, _, label = probe_mod._pve_probe()
+    assert status == "unknown" and label == "Unauthorized"

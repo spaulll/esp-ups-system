@@ -642,3 +642,14 @@ def test_malformed_pending_conf_file_does_not_crash(pm):
     with pm._pending_conf_lock:
         assert pm._pending_conf == {}
     pm._expire_pending_confirmations()
+
+
+def test_status_no_sensor_skips_pve_probe(pm):
+    calls = []
+    pm._esp32_state = {}
+    pm._pve_probe = lambda: calls.append(1) or ("up", 1, "0m")
+    text = pm.cmd_status()
+    assert "Sensor offline" in text, text
+    assert calls == [], "offline /status must not wait for PVE probe"
+    assert pm.handle_command("/status", None) == text
+    assert calls == []
