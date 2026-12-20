@@ -115,7 +115,11 @@ uint32_t wakeFailedCount = 0;
 
 // ==================== CACHED SENSOR STATE (core 0 → core 1) ====================
 volatile bool cachedMainsUp = true;
-volatile bool cachedWanUp   = true;
+volatile bool cachedWanUp   = true;       // last known value (display-only when invalid)
+volatile bool cachedWanProbeValid = false; // true only after a completed probe on live WiFi
+volatile unsigned long cachedWanProbeAt = 0; // millis() of last completed valid probe
+volatile bool wanProbeRequested = true;   // boot/reconnect: probe immediately
+volatile uint32_t wifiLinkEpoch = 0;      // bumps on every WiFi loss/reconnect
 volatile int  cachedMainsRaw = HIGH;
 volatile unsigned long mainsStableSince = 0;
 volatile int  pendingBlips  = 0;
@@ -197,6 +201,8 @@ void saveState();
 void clearFlags();
 bool isNodeDown();
 bool wanUpNow();
+bool wanProbeValidNow();
+void requestWanProbe();
 void confirmWan(const char* src);
 void clearWan(const char* src);
 void executeShutdown(const char* mode);
@@ -324,6 +330,9 @@ void resetFailureWindows() {
 // arrives after self-recovery just dissolves the suspect state.
 void confirmWan(const char* src) {
   if (wanDownNotified) return;   // idempotent once latched
+  // No completed probe on the current WiFi link: wait for a fresh valid
+  // probe, never latch from stale/unknown cached state.
+  if (!wanProbeValidNow()) return;
   if (wanUpNow()) {
     // Recovery raced the confirm: clear any suspect state and emit a ledger
     // event so the Pi can drop its pending confirmation instead of latching.
@@ -408,10 +417,28 @@ bool mainsUpNow() {
   return v;
 }
 
-bool wanUpNow() {
+bool wanProbeValidNow() {
+  if (WiFi.status() != WL_CONNECTED) return false;  // stale on link loss
   bool v;
-  portENTER_CRITICAL(&cacheMux); v = cachedWanUp; portEXIT_CRITICAL(&cacheMux);
+  portENTER_CRITICAL(&cacheMux); v = cachedWanProbeValid; portEXIT_CRITICAL(&cacheMux);
   return v;
+}
+
+bool wanUpNow() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  bool up, valid;
+  portENTER_CRITICAL(&cacheMux);
+  up = cachedWanUp;
+  valid = cachedWanProbeValid;
+  portEXIT_CRITICAL(&cacheMux);
+  // Invalid/stale probe is unknown, never a logic "up" or "down".
+  return valid && up;
+}
+
+void requestWanProbe() {
+  portENTER_CRITICAL(&cacheMux);
+  wanProbeRequested = true;
+  portEXIT_CRITICAL(&cacheMux);
 }
 
 String resetReasonStr() {
@@ -491,7 +518,9 @@ void executeShutdown(const char* mode) {
   resetWakeGuard();
   if (strcmp(mode, "mains") == 0) {
     sdMains = true;
-    if (!wanUpNow()) sdWAN = true;
+    // Only a confirmed WAN-down (not a stale cached false while WiFi is
+    // down/unknown) should also latch sdWAN on a mains shutdown.
+    if (wanDownNotified && !wanUpNow()) sdWAN = true;
     addEvent("shutdown_mains_start");
   } else if (strcmp(mode, "wan") == 0) {
     sdWAN = true;
@@ -719,20 +748,55 @@ void mainsCheckTask(void* pv) {
 // ==================== BACKGROUND TASK: WAN CHECK (core 0) ====================
 void wanCheckTask(void* pv) {
   esp_task_wdt_add(NULL);
-  TickType_t lastWake = xTaskGetTickCount();
   for (;;) {
     esp_task_wdt_reset();
-    bool up = false;
     // Only touch the TCP stack when associated — a blocking connect() while
     // WiFi is down starves the core-0 idle task and panics the interrupt WDT.
-    if (WiFi.status() == WL_CONNECTED) {
-      up = tcpCheck(WAN_TARGET_1, WAN_PORT, WAN_TCP_TIMEOUT) ||
-           tcpCheck(WAN_TARGET_2, WAN_PORT, WAN_TCP_TIMEOUT);
-    }
+    bool wifiUp = (WiFi.status() == WL_CONNECTED);
+    uint32_t epoch;
     portENTER_CRITICAL(&cacheMux);
-    cachedWanUp = up;
+    epoch = wifiLinkEpoch;
     portEXIT_CRITICAL(&cacheMux);
-    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(WAN_POLL_MS));
+    if (wifiUp) {
+      bool up = tcpCheck(WAN_TARGET_1, WAN_PORT, WAN_TCP_TIMEOUT) ||
+                tcpCheck(WAN_TARGET_2, WAN_PORT, WAN_TCP_TIMEOUT);
+      // Only a probe that completed while still associated on the same WiFi
+      // link generation may update WAN state. A probe racing a reconnect is
+      // discarded and retried because wanProbeRequested stays set.
+      if (WiFi.status() == WL_CONNECTED) {
+        portENTER_CRITICAL(&cacheMux);
+        if (epoch == wifiLinkEpoch) {
+          cachedWanUp = up;
+          cachedWanProbeValid = true;
+          cachedWanProbeAt = millis();
+          wanProbeRequested = false;
+        }
+        portEXIT_CRITICAL(&cacheMux);
+      } else {
+        portENTER_CRITICAL(&cacheMux);
+        cachedWanProbeValid = false;
+        portEXIT_CRITICAL(&cacheMux);
+      }
+    } else {
+      // WiFi down is not WAN evidence: invalidate logic state while keeping
+      // cachedWanUp as the last-known display value.
+      portENTER_CRITICAL(&cacheMux);
+      cachedWanProbeValid = false;
+      wanProbeRequested = false;
+      portEXIT_CRITICAL(&cacheMux);
+    }
+    // Poll every WAN_POLL_MS, but wake promptly when a probe is requested
+    // (boot/WiFi reconnect) instead of waiting out the 15s interval.
+    TickType_t waitStart = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - waitStart) < pdMS_TO_TICKS(WAN_POLL_MS)) {
+      bool req;
+      portENTER_CRITICAL(&cacheMux);
+      req = wanProbeRequested;
+      portEXIT_CRITICAL(&cacheMux);
+      if (req) break;
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    esp_task_wdt_reset();
   }
 }
 
@@ -783,6 +847,13 @@ void handleWifiReconnect() {
 // ==================== DEFERRED COMMAND HANDLER ====================
 void handlePendingCommand() {
   if (pendingCmd == CMD_NONE) return;
+  // A Pi wan_confirm must wait for a fresh valid probe on the current WiFi
+  // link (e.g. the command raced a reconnect): defer, keep the command
+  // pending, and ask for an immediate probe — never latch from stale data.
+  if (pendingCmd == CMD_WAN_CONFIRM && !wanProbeValidNow()) {
+    requestWanProbe();
+    return;
+  }
   Cmd cmd = pendingCmd;
   pendingCmd = CMD_NONE;
   switch (cmd) {
@@ -860,6 +931,8 @@ void handleGetState() {
   portENTER_CRITICAL(&cacheMux);
   bool mUp = cachedMainsUp;
   bool wUp = cachedWanUp;
+  bool wValid = cachedWanProbeValid;
+  unsigned long wProbeAt = cachedWanProbeAt;
   int raw = cachedMainsRaw;
   int blips = pendingBlips;
   unsigned long stableSince = mainsStableSince;
@@ -874,7 +947,12 @@ void handleGetState() {
   // promotes to unsigned long (0xFFFFFFFF = 1193h 2m on the Pi).
   long stableAgeMs = stableSince ? (long)(now - stableSince) : -1L;
   d["mainsStableSinceMs"] = stableAgeMs;
+  // wanUp stays the last-known display value; wanProbeValid says whether a
+  // completed probe on the current WiFi link backs it. wanProbeAtMs is the
+  // millis() timestamp of that probe (0 = never probed yet).
   d["wanUp"] = wUp;
+  d["wanProbeValid"] = wValid;
+  d["wanProbeAtMs"] = (long)wProbeAt;
   d["sdMains"] = sdMains;
   d["sdWAN"] = sdWAN;
   d["sdManual"] = sdManual;
@@ -1034,6 +1112,29 @@ void loop() {
   ArduinoOTA.handle();
   server.handleClient();
   handleWifiReconnect();
+  // Track WiFi link transitions at loop cadence (not just the 1s decision
+  // tick): a loss immediately makes the cached WAN probe unknown, and a
+  // reconnect must force a fresh probe before any WAN decision.
+  static bool wifiKnownUp = false;
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  if (!wifiOk) {
+    if (wifiKnownUp) {
+      portENTER_CRITICAL(&cacheMux);
+      cachedWanProbeValid = false;   // keep cachedWanUp as display-only
+      wifiLinkEpoch++;
+      portEXIT_CRITICAL(&cacheMux);
+      wanUpSince = 0;
+      wifiKnownUp = false;
+    }
+  } else if (!wifiKnownUp) {
+    portENTER_CRITICAL(&cacheMux);
+    cachedWanProbeValid = false;     // stale pre-loss probe is display-only
+    wifiLinkEpoch++;
+    wanProbeRequested = true;        // probe now, not after the 15s poll
+    portEXIT_CRITICAL(&cacheMux);
+    wanUpSince = 0;
+    wifiKnownUp = true;
+  }
   handlePendingCommand();
   unsigned long now = millis();
   if (now - lastDecision < DECISION_MS) return;
@@ -1041,10 +1142,15 @@ void loop() {
   // read cached state
   portENTER_CRITICAL(&cacheMux);
   bool mainsUp = cachedMainsUp;
-  bool wanUp   = cachedWanUp;
+  bool wanUpCached = cachedWanUp;
+  bool wanValid = cachedWanProbeValid;
   int blips    = pendingBlips;
   pendingBlips = 0;
   portEXIT_CRITICAL(&cacheMux);
+  // Unknown/invalid probe (WiFi down or awaiting fresh probe after
+  // reconnect) is neither up nor down for logic/restore decisions.
+  bool wanFresh = (WiFi.status() == WL_CONNECTED) && wanValid;
+  bool wanUp = wanFresh && wanUpCached;
   if (wanUp) {
     if (wanUpSince == 0) wanUpSince = now;
   } else {
@@ -1139,13 +1245,14 @@ void loop() {
     manualOverride = false;
     saveState();
   }
-  // WAN HANDSHAKE (only when WiFi is up — otherwise we can't reach the targets).
-  // Single failed polls are noise: suspect needs WAN_SUSPECT_MS of continuous
-  // failure, and the wanTimeoutMs shutdown countdown starts only on confirm
-  // (Pi "wan_confirm", or auto-confirm after WAN_PI_WAIT_MS of Pi silence).
-  bool wifiOk = (WiFi.status() == WL_CONNECTED);
-  if (!wanUp) {
-    if (wifiOk) {
+  // WAN HANDSHAKE — only a fresh valid probe on live WiFi is evidence.
+  // Invalid/unknown (WiFi down, awaiting post-reconnect probe) never starts
+  // suspect, auto-confirms, restores, or fires a shutdown from stale data.
+  // A confirmed countdown's elapsed time (now - wanFailSince) keeps running
+  // while WiFi is down; the next valid down probe can then fire it, while a
+  // fresh up probe emits wan_restored instead.
+  if (wanFresh) {
+    if (!wanUp) {
       if (wanFirstFailSince == 0) wanFirstFailSince = now;
       if (!wanSuspect && !wanDownNotified &&
           (now - wanFirstFailSince >= WAN_SUSPECT_MS)) {
@@ -1157,31 +1264,33 @@ void loop() {
           (now - wanSuspectSince >= WAN_PI_WAIT_MS)) {
         confirmWan("src=auto");
       }
+      if (wanDownNotified && !isNodeDown() && !manualOverride &&
+          (now - wanFailSince >= wanTimeoutMs)) {
+        executeShutdown("wan");
+      }
     } else {
-      wanFirstFailSince = 0;  // WiFi down proves nothing — don't age the window
-    }
-    if (wanDownNotified && wifiOk && !isNodeDown() && !manualOverride &&
-        (now - wanFailSince >= wanTimeoutMs)) {
-      executeShutdown("wan");
+      wanFirstFailSince = 0;
+      if (wanSuspect && !wanDownNotified) {
+        // Recovered while suspect-only (pre-confirm): false alarm, no user
+        // noise — the Pi drops the matching wan_cleared silently.
+        wanSuspect = false;
+        wanSuspectSince = 0;
+        addEvent("wan_cleared", "src=self");
+      }
+      if (wanDownNotified) {
+        unsigned long dur = now - wanFailSince;
+        wanDownNotified = false;
+        wanFailSince = 0;
+        wanSuspect = false;
+        wanSuspectSince = 0;
+        addEvent("wan_restored", ("downtimeMs=" + String(dur)).c_str());
+        persistCountdowns();
+      }
     }
   } else {
+    // Restart the fail window from scratch once a valid probe returns; an
+    // existing suspect/confirmed countdown is preserved (not acted upon here).
     wanFirstFailSince = 0;
-    if (wanSuspect && !wanDownNotified) {
-      // Recovered while suspect-only (pre-confirm): false alarm, no user
-      // noise — the Pi drops the matching wan_cleared silently.
-      wanSuspect = false;
-      wanSuspectSince = 0;
-      addEvent("wan_cleared", "src=self");
-    }
-    if (wanDownNotified) {
-      unsigned long dur = now - wanFailSince;
-      wanDownNotified = false;
-      wanFailSince = 0;
-      wanSuspect = false;
-      wanSuspectSince = 0;
-      addEvent("wan_restored", ("downtimeMs=" + String(dur)).c_str());
-      persistCountdowns();
-    }
   }
   // Refresh stored countdown remainders ~every 60s while live (bounded NVS
   // writes) so a reboot mid-outage resumes close to the real elapsed time.
