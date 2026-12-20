@@ -599,6 +599,9 @@ void startWake() {
   } else {
     wakeFlappySince = 0;
   }
+  // wake_sequence_start is emitted on entry, before any WOL packet exists:
+  // the Pi wording is "Preparing to Wake / waiting for power to settle".
+  // Actual dispatch is signalled separately by wol_dispatched below.
   addEvent("wake_sequence_start");
 }
 
@@ -629,11 +632,15 @@ void handleWakeProgress(unsigned long now) {
           // Persistent outage during the wait: abort, never boot into it.
           if (now - wkWaitDownSince >= WK_ABORT_DOWN_MS) {
             wakePhase = WK_IDLE;
+            wolAttempts = 0;
+            wakeFailedEmitted = false;
             resetWakeGuard();
+            addEvent("wake_aborted", "reason=mains_down");
             break;
           }
         } else if (now >= wakeStabilizeUntil) {
           sendWolBurst();
+          addEvent("wol_dispatched");
           wakePhase = WK_POLLING;
           wakeTs = now;
           lastLiveness = now;
@@ -641,6 +648,7 @@ void handleWakeProgress(unsigned long now) {
         }
       } else if (now - wakeTs >= SETTLE_MS) {
         sendWolBurst();
+        addEvent("wol_dispatched");
         wakePhase = WK_POLLING;
         wakeTs = now;
         lastLiveness = now;
