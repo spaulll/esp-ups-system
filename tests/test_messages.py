@@ -78,12 +78,12 @@ TAXONOMY_SNAPSHOTS = {
     ]),
     "wol_rexmitted": ("warning", [
         ({}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet. Still trying."),
-        ({"data": "attempt=1/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet (attempt=1/5). Still trying."),
-        ({"data": "attempt=2/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet (attempt=2/5). Still trying."),
-        ({"data": "attempt=5/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet (attempt=5/5). Still trying."),
+        ({"data": "attempt=1/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet — re-send 1 of 5. Still trying."),
+        ({"data": "attempt=2/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet — re-send 2 of 5. Still trying."),
+        ({"data": "attempt=5/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet — re-send 5 of 5. Still trying."),
     ]),
     "wake_failed": ("critical", [
-        ({}, "🚨 <b>Server Didn't Wake</b>\n\nAfter 5 wake attempts the server is still off. It needs manual attention.\n\nTry /on once it has power."),
+        ({}, "🚨 <b>Server Didn't Wake</b>\n\nAfter the initial wake plus 5 re-sends the server is still off. It needs manual attention.\n\nTry /on once it has power."),
     ]),
     "online_confirmed": ("critical", [
         ({}, "✅ <b>Server Is Back Online</b>\n\nThe server is up and responding."),
@@ -151,7 +151,7 @@ def test_tg_sanitize_escaping_snapshots(pm, raw, expected):
      "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12&lt;&amp;&gt; after power loss."),
     ("wol_rexmitted", {"data": "attempt=<2>&\""},
      "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn&#x27;t come up yet"
-     " (attempt=&lt;2&gt;&amp;&quot;). Still trying."),
+     " — wake signal re-sent. Still trying."),
 ])
 def test_event_message_escaping_snapshot(pm, event, payload, expected):
     """Device data flowing through a formatter is escaped exactly once."""
@@ -181,3 +181,30 @@ def test_parse_mins_baseline_snapshot(pm, raw, expected):
 ])
 def test_parse_blip_baseline_snapshot(pm, raw, expected):
     assert pm._parse_blip(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("1x", 1),
+    ("2x", 2),
+    (" 12x ", 12),
+    ("0x", 1),
+    ("garbage", 1),
+    ("", 1),
+    (None, 1),
+])
+def test_parse_blip_count_fallback(pm, raw, expected):
+    assert pm._parse_blip_count(raw) == expected
+    assert pm._parse_blip_count({"data": raw}) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("attempt=1/5", "re-send 1 of 5"),
+    ("attempt=5/5", "re-send 5 of 5"),
+    ("attempt=2/5", "re-send 2 of 5"),
+    ("attempt=<2>&\"", "wake signal re-sent"),
+    ("garbage", "wake signal re-sent"),
+])
+def test_parse_wol_attempt_user_friendly(pm, raw, expected):
+    out = pm._parse_wol_attempt(raw)
+    assert out == expected
+    assert "attempt=" not in out

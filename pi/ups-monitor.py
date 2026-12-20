@@ -144,6 +144,10 @@ _wan_pending = None
 OFFLINE_VERIFY_DEDUPE_SEC = 30
 _offline_verify_at = 0.0
 
+# Firmware MAX_WOL counts WOL re-sends AFTER the initial burst: 1 initial
+# burst + up to 5 re-sends (6 bursts total) before wake_failed.
+WOL_MAX_RESENDS = 5
+
 # notification engine
 _notify_queue = []          # list of (event_key, class, payload_dict)
 _notify_lock  = threading.Lock()
@@ -224,13 +228,28 @@ def _load_counters():
     else:
         _daily_counters = {"date": _today(), "mains_down": 0, "shutdowns": 0, "blips": 0}
 
-def _bump_counter(key):
+def _bump_counter(key, amount=1):
     global _daily_counters
+    try:
+        n = int(amount)
+    except Exception:
+        n = 1
+    if n < 1:
+        n = 1
     with _lock:
         if _daily_counters.get("date") != _today():
             _daily_counters = {"date": _today(), "mains_down": 0, "shutdowns": 0, "blips": 0}
-        _daily_counters[key] = _daily_counters.get(key, 0) + 1
+        _daily_counters[key] = _daily_counters.get(key, 0) + n
         _save_json(COUNTERS_FILE, _daily_counters)
+
+def _parse_blip_count(data):
+    """Blip batch size from '2x' (event dict or raw value); fallback 1."""
+    try:
+        raw = data.get("data") if isinstance(data, dict) else data
+        n = int(str(raw).strip().rstrip("xX"))
+        return n if n > 0 else 1
+    except Exception:
+        return 1
 
 # ===================== SYSTEMD WATCHDOG (sd_notify) =====================
 def _sd_notify(msg):
@@ -800,11 +819,12 @@ EVENT_TAXONOMY = {
     "wol_rexmitted": (
         "warning",
         lambda d: "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet"
-                  + (f" ({d.get('data') or 'retrying'})." if d.get('data') else ".")
+                  + (f" — {_parse_wol_attempt(d.get('data'))}." if d.get('data') else ".")
                   + " Still trying."),
     "wake_failed": (
         "critical",
-        lambda d: "🚨 <b>Server Didn't Wake</b>\n\nAfter 5 wake attempts the server is still off."
+        lambda d: "🚨 <b>Server Didn't Wake</b>\n\nAfter the initial wake plus "
+                  + f"{WOL_MAX_RESENDS} re-sends the server is still off."
                   + " It needs manual attention.\n\nTry /on once it has power."),
     "online_confirmed": (
         # Never notified directly (see process_event): the PVE-verified
@@ -869,6 +889,19 @@ def _parse_blip(data):
         return f"{n} time{'s' if n != 1 else ''}"
     except (TypeError, ValueError):
         return str(data)
+
+
+def _parse_wol_attempt(data):
+    """'attempt=2/5' -> 're-send 2 of 5' (never leak raw attempt=)."""
+    try:
+        raw = str(data).strip().split("=", 1)[-1]
+        num_s, total_s = raw.split("/", 1)
+        num, total = int(num_s), int(total_s)
+        if total > 0 and 0 < num <= total:
+            return f"re-send {num} of {total}"
+    except Exception:
+        pass
+    return "wake signal re-sent"
 
 
 def _parse_gpio_test(data):
@@ -1341,7 +1374,7 @@ def process_event(evt, seq, data):
     if evt == "mains_down":
         _bump_counter("mains_down")
     elif evt == "mains_blip":
-        _bump_counter("blips")
+        _bump_counter("blips", _parse_blip_count(data))
     elif evt in ("shutdown_mains_start", "shutdown_wan_start", "shutdown_manual_start"):
         _bump_counter("shutdowns")
     notify_event(evt, klass, fmt(data))

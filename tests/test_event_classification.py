@@ -104,6 +104,36 @@ def test_bump_counters_only_for_matching_events(pm):
     assert pm._daily_counters["shutdowns"] == 1
 
 
+def test_batched_blips_increment_counter_by_count(pm):
+    """'2x' batch counts as two blips; malformed/zero falls back to 1."""
+    pm._daily_counters = {"date": pm._today(), "mains_down": 0, "shutdowns": 0, "blips": 0}
+    pm.process_event("mains_blip", 1, {"event": "mains_blip", "data": "2x"})
+    assert pm._daily_counters["blips"] == 2
+    pm.process_event("mains_blip", 2, {"event": "mains_blip", "data": "3x"})
+    assert pm._daily_counters["blips"] == 5
+    pm.process_event("mains_blip", 3, {"event": "mains_blip", "data": "garbage"})
+    assert pm._daily_counters["blips"] == 6
+    pm.process_event("mains_blip", 4, {"event": "mains_blip", "data": "0x"})
+    assert pm._daily_counters["blips"] == 7
+    pm.process_event("mains_blip", 5, {"event": "mains_blip"})
+    assert pm._daily_counters["blips"] == 8
+
+
+def test_wake_failed_message_counts_initial_plus_resends(pm):
+    """Firmware MAX_WOL=5 is re-sends AFTER the initial burst (6 total)."""
+    _, fmt = pm.EVENT_TAXONOMY["wake_failed"]
+    msg = fmt({})
+    assert "initial wake plus 5 re-sends" in msg, msg
+    assert "5 wake attempts" not in msg, msg
+
+
+def test_wol_rexmit_message_never_exposes_raw_attempt_field(pm):
+    _, fmt = pm.EVENT_TAXONOMY["wol_rexmitted"]
+    msg = fmt({"data": "attempt=2/5"})
+    assert "re-send 2 of 5" in msg, msg
+    assert "attempt=" not in msg, msg
+
+
 def test_restored_format_millis_to_seconds(pm):
     _, fmt = pm.EVENT_TAXONOMY["mains_restored"]
     msg = fmt({"data": "downtimeMs=123000"})
