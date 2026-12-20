@@ -46,7 +46,7 @@ const unsigned long DEFAULT_WAN_TIMEOUT_MS = 600000;
 const unsigned long SETTLE_MS          = 30000;
 const unsigned long PROX_POLL_MS       = 15000;
 const unsigned long RE_WOL_AFTER_MS    = 120000;
-const uint8_t       MAX_WOL            = 5;
+const uint8_t       MAX_WOL            = 5;   // re-sends after initial burst (6 total)
 const uint8_t       MAX_WEBHOOK_RETRY  = 6;
 const unsigned long WEBHOOK_RETRY_MS   = 10000;
 const unsigned long WAN_SUSTAIN_MS     = 30000;
@@ -673,7 +673,10 @@ void handleWakeProgress(unsigned long now) {
           wolAttempts = 0;
           lastWakeEndedAt = now;
           resetWakeGuard();
-        } else if (wolAttempts < MAX_WOL && now - lastReWol >= RE_WOL_AFTER_MS) {
+        }
+        // MAX_WOL counts re-sends AFTER the initial burst, so wake_failed
+        // means initial + MAX_WOL (6) bursts total.
+        else if (wolAttempts < MAX_WOL && now - lastReWol >= RE_WOL_AFTER_MS) {
           wolAttempts++;
           wolRexmitCount++;
           addEvent("wol_rexmitted", ("attempt=" + String(wolAttempts) + "/" + String(MAX_WOL)).c_str());
@@ -1200,7 +1203,8 @@ void loop() {
     }
     return;
   }
-  // drain blips (only when not in outage — single event per batch)
+  // drain blips (only when not in outage — single event per batch).
+  // Data is the batch size ("2x") so the Pi can add each blip to counters.
   if (blips > 0) {
     blipCount += blips;
     addEvent("mains_blip", (String(blips) + "x").c_str());
