@@ -885,12 +885,15 @@ void handlePendingCommand() {
     case CMD_SHUTDOWN:
       if (!isNodeDown()) executeShutdown("manual");
       else {
-        // Retry path: flags say down but the node is still up (shutdown
-        // webhook never acked). Re-arm the webhook without touching flags.
+        // Retry path: flags say down but the node may still be up (shutdown
+        // webhook never acked). Re-arm the webhook without touching flags or
+        // outage cause, and emit a distinct retry event so the Pi can run
+        // offline verification with the manual reason.
         wakePhase = WK_IDLE;
         sdPhase = SHD_SENDING;
         sdRetry = 0;
         sdLastTry = 0;
+        addEvent("shutdown_retry", "trigger=manual");
       }
       break;
     case CMD_MAINSDELAY: {
@@ -1157,20 +1160,22 @@ void loop() {
     wanUpSince = 0;
   }
   // Boot re-arm probe: only after WiFi is up can we tell whether the node is
-  // already alive (BIOS auto-boot after a blackout) or genuinely still down.
+  // already alive (BIOS auto-boot after a blackout) or still down. Flags never
+  // trigger background shutdown retries: adopt an externally-up node (auto
+  // AND stale sdManual), otherwise keep the flags + restore arming and hold
+  // idle. An operator /off still takes the explicit retry path (emits
+  // shutdown_retry); a transient/uncertain liveness probe therefore never
+  // causes 6 failed webhook events or a blind shutdown.
   if (bootReArmPending && WiFi.status() == WL_CONNECTED) {
-    if (!sdManual && (sdMains || sdWAN) && nodeLivenessOk()) {
-      // The node is up on its own — the shutdown either completed pre-reboot
-      // or was never needed; adopt reality, never re-issue a webhook.
-      bootReArmPending = false;
+    bootReArmPending = false;
+    if (nodeLivenessOk()) {
       clearFlags();
       resetFailureWindows();
       addEvent("online_confirmed");
     } else {
-      bootReArmPending = false;
-      sdPhase = SHD_SENDING;
+      sdPhase = SHD_IDLE;
       sdRetry = 0;
-      sdLastTry = 0;
+      Serial.println("[boot] re-arm: node not proven up — holding flags, no webhook retries");
     }
   }
   // handle ongoing shutdown webhook
