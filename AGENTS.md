@@ -45,8 +45,8 @@ gates, and locked architecture decisions (Appendix A/B). Read it before any work
 - Event flow: ESP32 event ledger (seq + `GET /events?since=N`) → Pi reconciler;
   webhooks are fast-path nudges carrying `&seq=`, auth'd by shared token.
 - Locked timings: 5-min mains delay (`/mainsdelay` 1–720), 10-min WAN
-  (`/wantimeout` 5–120), restore = 15s settle → WOL → ping + TCP :8006 every 15s
-  → re-WOL after 120s (max 5). Manual `/off`/`/on` semantics match v1.
+  (`/wantimeout` 5–120), restore = 30s settle → WOL → ping + TCP :8006 every 15s
+  → re-WOL after 120s (initial + max 5 re-sends). Manual `/off`/`/on` semantics match v1.
 
 ## Live environment (v1 still in production)
 

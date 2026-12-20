@@ -7,7 +7,7 @@
 | Mains detection | TCP connect to extender :80 | **Optocoupler on GPIO — no network in the path** |
 | Fake powercuts | Constant (2% probe failures) | Impossible by design (electrical signal) |
 | Mains → shutdown | 5 min (TG-adjustable) | Same — 5 min default, TG-adjustable 1–720 |
-| Mains restore → wake | WOL + Pi-side verify | **15s settle → WOL → poll Proxmox → re-WOL if not up (max 5)** |
+| Mains restore → wake | WOL + Pi-side verify | **30s settle → WOL → poll Proxmox → re-WOL if not up (max 5 re-sends)** |
 | WAN detection | TCP :53 to 8.8.8.8/1.1.1.1 | Same (network is inherently the signal here) |
 | WAN → shutdown | 10 min | Same; WAN restore → WOL |
 | Notifications | Fire-and-forget webhooks | Event ledger (seq) + Pi reconciler → nothing lost, no duplicates |
@@ -71,9 +71,9 @@ ups-system/
        mains restore (GPIO high ≥3s)   │   WAN restore (wanUp ≥30s)
        AND sdMains (or manual-off-     │   AND sdWAN
        while-mains-down)               │
-                    └────> wait 15s ──> WOL ──> liveness: ICMP ping + TCP :8006
+                    └────> wait 30s ──> WOL ──> liveness: ICMP ping + TCP :8006
                                                │ every 15s; still down after 120s
-                                               │ → WOL again (max 5 attempts)
+                                               │ → WOL again (initial + max 5 re-sends)
                                                ▼
                                     clear flags, notify "online confirmed"
 ```
@@ -122,11 +122,11 @@ ups-system/
 ### 1.2 Timers & policy (all persisted in NVS, all TG-adjustable)
 - [x] `mainsDelayMs` — default 300000 (5 min); `/mainsdelay <1–720>` from TG; persisted
 - [x] `wanTimeoutMs` — default 600000 (10 min); TG-adjustable for symmetry
-- [x] Restore sequence constants: `SETTLE_MS = 15000`, `PROX_POLL_SEC = 15`, `RE_WOL_AFTER = 120s`, `MAX_WOL = 5`
+- [x] Restore sequence constants: `SETTLE_MS = 30000`, `PROX_POLL_SEC = 15`, `RE_WOL_AFTER = 120s`, `MAX_WOL = 5` (re-sends after the initial burst)
 
 ### 1.3 Actuation
 - [x] Shutdown: `GET http://192.168.0.50:9999/shutdown` (agent on the node) — on failure retry every 10s ×6; every attempt logged to ledger (`shutdown_webhook_ok/failed`)
-- [x] Wake: `SETTLE_MS` → WOL broadcast ×3 packets 1s apart → liveness check every 15s (**ICMP ping, then TCP :8006 — both must pass**) → still down after 120s → re-WOL (≤5 attempts) → `wol_rexmitted` events; give-up emits `wake_failed` (critical)
+- [x] Wake: `SETTLE_MS` (30s; strict flutter guard up to 5 min) → WOL broadcast ×3 packets 1s apart → liveness check every 15s (**ICMP ping, then TCP :8006 — both must pass**) → still down after 120s → re-WOL (initial burst + up to 5 re-sends) → `wol_rexmitted` events; give-up emits `wake_failed` (critical)
 - [x] Flags: `sdMains`, `sdWAN`, `sdManual`, `manualOffWhileMainsDown`, `manualOverride` — NVS-persisted, semantics per edge-case table (incl. "both flags set" when both causes down at fire time)
 
 ### 1.4 Interfaces (keep from v1, they were sound)
@@ -136,7 +136,7 @@ ups-system/
 - [x] `notifyPi()` webhook = fast-path nudge only (fire-and-forget OK; ledger is authority), carries `&seq=` + shared token
 - [x] WiFi: non-blocking reconnect (BSSID-locked), task watchdogs on network tasks, `WiFi.setSleep(false)`
 
-**Phase 1 acceptance (bench):** jumper-wire drill — pull GPIO low 5+ min → shutdown webhook hits test receiver; restore → 15s → WOL packets seen (Wireshark/tcpdump) → re-WOL fires if :8006 unreachable; `/events` replays cleanly to a mock Pi; ESP32 reboot mid-countdown resumes correctly from NVS.
+**Phase 1 acceptance (bench):** jumper-wire drill — pull GPIO low 5+ min → shutdown webhook hits test receiver; restore → 30s → WOL packets seen (Wireshark/tcpdump) → re-WOL fires if :8006 unreachable; `/events` replays cleanly to a mock Pi; ESP32 reboot mid-countdown resumes correctly from NVS.
 - [x] **Remaining (user):** add `NOTIFY_TOKEN=__NOTIFY_TOKEN__ (long random) + `PI_NOTIFY_URL=` to `.env` (new keys this phase); then the hands-on bench drill above via `deploy/ota-esp32.sh`.
 
 ---
@@ -194,7 +194,7 @@ ups-system/
 
 - [x] 2s mains cut → `blip` info only; no countdown; no shutdown
 - [x] 30s mains cut → countdown starts; cancels on restore with "restored" + downtime — **validated today in a real outage**
-- [x] 6 min mains cut → countdown → shutdown confirmed (API) → 15s → WOL → Proxmox online confirmed
+- [x] 6 min mains cut → countdown → shutdown confirmed (API) → settle → WOL → Proxmox online confirmed
 - [x] 6 min mains cut with WiFi-router rebooted mid-way → shutdown webhook retried after reconnect, still fires ≤5 min + reconnect delay
 - [x] `/on` during active countdown → override message, no shutdown; countdown resumes next outage
 - [x] `/off` → stays off through any power events; `/on` → wake
@@ -335,7 +335,7 @@ GOT=$(curl -sf -m 8 "http://$ESP/state" | python3 -c 'import sys,json;print(json
 | Mains confirm (stable low) | 3s | no |
 | Mains shutdown delay | 5 min | `/mainsdelay` 1–720 min |
 | WAN shutdown delay | 10 min | `/wantimeout` 5–120 min |
-| Restore settle before WOL | 15s | no |
+| Restore settle before WOL | 30s | no |
 | Wake liveness check | ICMP ping + TCP :8006, every 15s | no |
-| Re-WOL after | 120s (max 5) | no |
+| Re-WOL after | 120s (max 5 re-sends after initial burst) | no |
 | Shutdown webhook retry | 10s (max 6) | no |
