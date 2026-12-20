@@ -1573,12 +1573,21 @@ def cmd_status():
         lines.append("")
         lines.append("🧪 <b>TEST MODE</b> — mains input simulated, real outages invisible. "
                      "Restore live sensing on the ESP before trusting this status.")
+    if s.get("manualOverride"):
+        lines.append("")
+        lines.append("⏸ <b>Auto-shutdown suspended (manual override)</b> — "
+                     "use /off to shut the server down.")
 
     # Extrapolate elapsed from cached mainsFailSinceMs using wall-clock, the
     # same way the live countdown card does — so /status never looks stale.
+    # Only render when a real countdown is active: flags/override suppress it
+    # exactly like _countdown_active(), never showing a contradictory timer.
     mfail = s.get("mainsFailSinceMs", 0) or 0
     mdelay = s.get("mainsDelayEffectiveMs") or s.get("mainsDelayMs", 300000) or 1
-    if mains_down_notified() and mfail:
+    counting = (mfail > 0
+                and not (s.get("sdMains") or s.get("sdWAN") or s.get("sdManual")
+                         or s.get("manualOverride")))
+    if counting:
         if s.get("mainsReturnSuspect"):
             lines.append("")
             lines.append("🟡 <b>Power is back — checking stability…</b>")
@@ -1683,14 +1692,25 @@ def cmd_diag():
     return "\n".join(lines)
 
 def cmd_set_delay(cmd, mins_str):
-    if mins_str in ("reset", None):
+    raw = "" if mins_str is None else str(mins_str).strip()
+    lo, hi = (1, 720) if cmd == "mainsdelay" else (5, 120)
+    if not raw:
+        with _lock:
+            state = dict(_esp32_state)
+        try:
+            cur_ms = state.get("mainsDelayMs" if cmd == "mainsdelay" else "wanTimeoutMs")
+            default_min = MAINS_DELAY_DEFAULT_MIN if cmd == "mainsdelay" else WAN_TIMEOUT_DEFAULT_MIN
+            cur_min = int((cur_ms if cur_ms is not None else default_min * 60000) // 60000)
+        except Exception:
+            cur_min = MAINS_DELAY_DEFAULT_MIN if cmd == "mainsdelay" else WAN_TIMEOUT_DEFAULT_MIN
+        return (f"Usage: /{cmd} <{lo}–{hi}|reset> — current: {cur_min} min")
+    if raw.lower() == "reset":
         mins = MAINS_DELAY_DEFAULT_MIN if cmd == "mainsdelay" else WAN_TIMEOUT_DEFAULT_MIN
     else:
         try:
-            mins = int(mins_str)
+            mins = int(raw)
         except ValueError:
             return "❌ Minutes must be a number."
-    lo, hi = (1, 720) if cmd == "mainsdelay" else (5, 120)
     if not (lo <= mins <= hi):
         return f"❌ {cmd} range is {lo}–{hi}."
     label = "power" if cmd == "mainsdelay" else "internet"
@@ -1779,6 +1799,29 @@ def cmd_on():
     """
     s = _esp_snapshot()
     if s:
+        # A wake already in progress: the ESP ignores duplicate wake commands
+        # while settling/polling, so never send one or claim a new signal.
+        if s.get("wakePhase") in (1, 2):
+            return ("⏳ <b>Already waking</b> — a wake sequence is in progress."
+                    " Confirmation follows when the server is actually online.")
+        flags = s.get("sdMains") or s.get("sdWAN") or s.get("sdManual")
+        if flags:
+            # Shutdown flags are set: the node is down or going down. /on
+            # cancels the pending shutdown and wakes — never claim it stays up.
+            prox_status, _, _ = _pve_probe()
+            ok = _send_esp("wake")
+            if not ok:
+                return "❌ ESP32 unreachable."
+            if prox_status == "unknown":
+                return ("⚠️ Wake commanded — couldn't verify the server's state"
+                        " (API unreachable), so the pending shutdown was cancelled.\n\n"
+                        "The wake signal goes out once power settles — the server can"
+                        " take a few minutes to come up. Confirmation follows when it's"
+                        " actually online.")
+            return ("✅ Wake commanded — the pending shutdown was cancelled.\n\n"
+                    "The wake signal goes out once power settles — the server can take"
+                    " a few minutes to come up. Confirmation follows when it's"
+                    " actually online.")
         counting = (s.get("mainsFailSinceMs", 0) or 0) > 0 or (s.get("wanFailSinceMs", 0) or 0) > 0
         if counting and not s.get("manualOverride"):
             ok = _send_esp("wake")

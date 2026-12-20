@@ -393,3 +393,133 @@ def test_status_and_diag_tolerate_legacy_or_invalid_wan_probe_fields(pm):
         status = pm.cmd_status()
         diag = pm.cmd_diag()
         assert "WAN" in status and "WAN" in diag, (state, status, diag)
+
+
+def test_status_override_hides_countdown(pm):
+    """manualOverride + nonzero mainsFailSinceMs shows suspension, never a timer."""
+    pm._esp32_state = {"mainsUp": False, "wanUp": True, "fw": "V9.0",
+                       "mainsDelayMs": 300000, "mainsDelayEffectiveMs": 300000,
+                       "mainsFailSinceMs": 120000, "manualOverride": True,
+                       "mainsReturnSuspect": True,
+                       "sdMains": False, "sdWAN": False, "sdManual": False}
+    pm._pve_probe = lambda: ("up", 100, "1m")
+    text = pm.cmd_status()
+    assert "Auto-shutdown suspended (manual override)" in text, text
+    assert "Auto-shutdown in" not in text, text
+    assert "100%" not in text, text
+    assert "checking stability" not in text, text
+
+
+@pytest.mark.parametrize("flag", ["sdMains", "sdWAN", "sdManual"])
+def test_status_shutdown_flags_hide_stale_countdown(pm, flag):
+    """Flags set + nonzero fail timer must not render a contradictory countdown."""
+    pm._esp32_state = {"mainsUp": False, "wanUp": True, "fw": "V9.0",
+                       "mainsDelayMs": 300000, "mainsDelayEffectiveMs": 300000,
+                       "mainsFailSinceMs": 120000, "manualOverride": False,
+                       "mainsReturnSuspect": False,
+                       "sdMains": False, "sdWAN": False, "sdManual": False}
+    pm._esp32_state[flag] = True
+    pm._pve_probe = lambda: ("up", 100, "1m")
+    text = pm.cmd_status()
+    assert "Auto-shutdown in" not in text, text
+    assert "100%" not in text, text
+    assert "Shutting down" in text, text
+
+
+def test_status_normal_countdown_still_renders_bar(pm):
+    pm._esp32_state = {"mainsUp": False, "wanUp": True, "fw": "V9.0",
+                       "mainsDelayMs": 300000, "mainsDelayEffectiveMs": 300000,
+                       "mainsFailSinceMs": 60000, "manualOverride": False,
+                       "mainsReturnSuspect": False,
+                       "sdMains": False, "sdWAN": False, "sdManual": False}
+    pm._pve_probe = lambda: ("up", 100, "1m")
+    text = pm.cmd_status()
+    assert "Auto-shutdown in" in text and "<code>" in text, text
+
+
+@pytest.mark.parametrize("phase", [1, 2])
+def test_on_while_wake_in_progress_does_not_resend(pm, phase):
+    pm._esp32_state = {"mainsUp": True, "wanUp": True,
+                       "sdMains": True, "sdWAN": False, "sdManual": False,
+                       "mainsFailSinceMs": 0, "wanFailSinceMs": 0,
+                       "wakePhase": phase}
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+    pm._pve_probe = lambda: ("down", None, "Offline")
+    reply = pm.handle_command("/on", None)
+    assert "Already waking" in reply and "onfirmation follows" in reply, reply
+    assert "signal sent" not in reply.lower(), reply
+    assert sent == [], f"duplicate wake must be skipped: {sent}"
+
+
+@pytest.mark.parametrize("counting", [False, True])
+def test_on_with_shutdown_flags_sends_wake_not_override(pm, counting):
+    """Flags set (down or shutting down) take priority over countdown override."""
+    pm._esp32_state = {"mainsUp": False, "wanUp": True,
+                       "sdMains": True, "sdWAN": False, "sdManual": False,
+                       "manualOverride": False,
+                       "mainsFailSinceMs": 120000 if counting else 0,
+                       "wanFailSinceMs": 0}
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+    pm._pve_probe = lambda: ("up", 100, "1m")
+    reply = pm.handle_command("/on", None)
+    assert "Wake commanded" in reply, reply
+    assert "stays up" not in reply and "Override sent" not in reply, reply
+    assert sent == [{"cmd": "wake"}], sent
+
+
+@pytest.mark.parametrize("prox", ["up", "down", "unknown"])
+def test_on_with_flags_is_honest_for_each_pve_state(pm, prox):
+    pm._esp32_state = {"mainsUp": True, "wanUp": True,
+                       "sdMains": False, "sdWAN": False, "sdManual": True,
+                       "mainsFailSinceMs": 0, "wanFailSinceMs": 0}
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+    pm._pve_probe = lambda: (prox, None if prox != "up" else 100, "x")
+    reply = pm.handle_command("/on", None)
+    assert "Wake commanded" in reply and "onfirmation follows" in reply, reply
+    assert "few minutes" in reply, reply
+    assert "signal sent" not in reply.lower(), reply
+    if prox == "unknown":
+        assert "API unreachable" in reply, reply
+    assert sent == [{"cmd": "wake"}], sent
+
+
+def test_on_override_online_still_applies_when_no_flags(pm):
+    pm._esp32_state = {"mainsUp": False, "wanUp": True,
+                       "sdMains": False, "sdWAN": False, "sdManual": False,
+                       "manualOverride": False,
+                       "mainsFailSinceMs": 120000, "wanFailSinceMs": 0}
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+    pm._pve_probe = lambda: ("up", 100, "1m")
+    reply = pm.handle_command("/on", None)
+    assert "Override sent" in reply and "stays up" in reply, reply
+    assert sent == [{"cmd": "wake"}], sent
+
+
+@pytest.mark.parametrize("arg", [None, "", "   "])
+def test_delay_command_no_arg_returns_usage_without_esp(pm, arg):
+    pm._esp32_state = {"mainsDelayMs": 420000, "wanTimeoutMs": 900000}
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+    for cmd, flag, lo, hi, cur in (
+        ("/mainsdelay", "mainsdelay", "1", "720", "7"),
+        ("/wantimeout", "wantimeout", "5", "120", "15"),
+    ):
+        before_calls = len(pm._tg_send_msg_calls)
+        reply = pm.handle_command(cmd, arg)
+        assert f"/{flag} <{lo}–{hi}|reset>" in reply, reply
+        assert f"current: {cur} min" in reply, reply
+        assert len(pm._tg_send_msg_calls) == before_calls, "must not send waiting message"
+    assert sent == [], f"no-arg must not call ESP: {sent}"
+
+
+def test_delay_command_reset_case_and_whitespace(pm):
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+    assert pm.handle_command("/mainsdelay", "  ReSeT ") is None
+    assert pm.handle_command("/wantimeout", " reset ") is None
+    assert sent == [{"cmd": "mainsdelay", "minutes": 5},
+                    {"cmd": "wantimeout", "minutes": 10}], sent
