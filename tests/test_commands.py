@@ -305,15 +305,23 @@ def test_status_server_down_only_when_actually_offline(pm):
 
 
 def test_status_waking_while_node_still_offline(pm):
-    """Wake in progress (wakePhase settling/polling) + node offline ->
-    /status shows 'Waking…', not silence."""
+    """Wake in progress + node offline -> /status is honest per phase:
+    phase 1 (settling) prepares, phase 2 (polling) reports signal sent,
+    phase 3 (failed) says so."""
     for phase in (1, 2):
         pm._esp32_state = {"mainsUp": True, "wanUp": True, "fw": "V7.0",
                            "sdMains": False, "sdWAN": False, "sdManual": False,
                            "wakePhase": phase, "mainsFailSinceMs": 0}
         pm._pve_probe = lambda: ("down", None, "Offline")
         text = pm.cmd_status()
-        assert "Waking" in text, f"phase={phase}: {text}"
+        if phase == 1:
+            assert "Preparing to wake" in text, text
+            assert "signal sent" not in text, f"must not claim sent while settling: {text}"
+        else:
+            assert "Waking" in text and "wake signal sent" in text, text
+    pm._esp32_state["wakePhase"] = 3
+    text = pm.cmd_status()
+    assert "Wake failed" in text, text
 
 
 def test_off_when_pve_unknown_refuses_to_risk_shutdown(pm):
@@ -368,6 +376,7 @@ def test_on_ack_sets_expectations(pm):
     assert "Wake commanded" in reply, reply
     assert "few minutes" in reply, reply
     assert "onfirmation follows" in reply, reply
+    assert "signal sent" not in reply.lower(), f"must not claim sent before settle: {reply}"
 
 def test_status_and_diag_tolerate_legacy_or_invalid_wan_probe_fields(pm):
     """Pi must render legacy /state without wanProbeValid/wanProbeAtMs and

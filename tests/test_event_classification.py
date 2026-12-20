@@ -131,6 +131,26 @@ def test_wake_sequence_start_neutral_no_power_claim(pm):
     _, fmt = pm.EVENT_TAXONOMY["wake_sequence_start"]
     msg = fmt({})
     assert "Power is back" not in msg, msg
+    assert "sending now" not in msg.lower(), msg
+    assert "signal sent" not in msg.lower(), msg
+
+
+def test_wol_events_align_with_dispatch_and_abort(pm):
+    """wake_sequence_start is the waiting stage; only wol_dispatched claims
+    the signal went out; a strict-wait abort is visible to the user."""
+    klass, fmt = pm.EVENT_TAXONOMY["wol_dispatched"]
+    assert klass == "warning", klass
+    sent = fmt({})
+    assert "Wake Signal Sent" in sent and "confirmation follows" in sent, sent
+    assert "sending now" not in sent.lower(), sent
+
+    klass, fmt = pm.EVENT_TAXONOMY["wake_aborted"]
+    assert klass == "warning", klass
+    aborted = fmt({"data": "reason=mains_down"})
+    assert "Wake Cancelled" in aborted, aborted
+    assert "no wake signal was sent" in aborted, aborted
+    for word in ("reason=", "mainsDown", "GPIO", "strict"):
+        assert word not in aborted, f"internal word leaked: {word}: {aborted}"
 
 
 def test_online_confirmed_neutral_no_power_event(pm):

@@ -784,9 +784,19 @@ EVENT_TAXONOMY = {
                   + " or the shutdown service is down. The wake-up logic stays armed."),
     "wake_sequence_start": (
         "critical",
-        lambda d: "🟡 <b>Waking the Server</b>\n\nWake-up signal sending now."
-                  " The server can take a few minutes to come up —"
+        lambda d: "🟡 <b>Preparing to Wake</b>\n\nWaiting for power to settle"
+                  " before sending the wake signal. The server can take a few"
+                  " minutes to come up — confirmation follows when it's actually online."),
+    "wol_dispatched": (
+        "warning",
+        lambda d: "🟡 <b>Wake Signal Sent</b>\n\nPower has settled — wake signal"
+                  " sent to the server. It can take a few minutes to come up;"
                   " confirmation follows when it's actually online."),
+    "wake_aborted": (
+        "warning",
+        lambda d: "🟡 <b>Wake Cancelled</b>\n\nPower dropped again while waiting"
+                  " for it to settle, so no wake signal was sent and the server"
+                  " stays off.\n\nUse /on again once power is steady."),
     "wol_rexmitted": (
         "warning",
         lambda d: "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet"
@@ -805,7 +815,9 @@ EVENT_TAXONOMY = {
         lambda d: "✅ <b>Server Is Back Online</b>\n\nThe server is up and responding."),
     "manual_on": (
         "info",
-        lambda d: "✅ <b>Manual Wake</b>\n\nWake-up signal sent as you asked."),
+        lambda d: "✅ <b>Manual Wake</b>\n\nWake requested — waiting for power"
+                  " to settle before sending the wake signal. Confirmation"
+                  " follows when it's actually online."),
     "manual_override": (
         "warning",
         lambda d: "⚠️ <b>Auto-Shutdown Disabled</b>\n\nYou pressed /on during the outage, so"
@@ -1562,10 +1574,20 @@ def cmd_status():
             lines.append(f"🛡 <b>Server down</b> · {reason}")
         else:
             lines.append(f"🟡 <b>Server state unclear</b> · {reason} — API unreachable")
-    elif prox_status in ("down", "unknown") and s.get("wakePhase") in (1, 2):
+    elif prox_status in ("down", "unknown") and s.get("wakePhase") in (1, 2, 3):
         lines.append("")
-        lines.append("🟡 <b>Waking…</b> — wake signal sent, waiting for the"
-                     " server to come up (can take a few minutes)")
+        wp = s.get("wakePhase")
+        if wp == 1:
+            # WK_SETTLING: no WOL packet has been sent yet (30s settle, or up
+            # to 5 min strict stability wait) — never claim the signal went out.
+            lines.append("🟡 <b>Preparing to wake…</b> — waiting for power to"
+                         " settle before sending the wake signal")
+        elif wp == 2:
+            lines.append("🟡 <b>Waking…</b> — wake signal sent, waiting for the"
+                         " server to come up (can take a few minutes)")
+        else:
+            lines.append("🔴 <b>Wake failed</b> — server didn't come up after the"
+                         " wake attempts. Try /on once it has power.")
     lines.append("")
     lines.append(f"📊 Today: {counters.get('mains_down',0)}× power loss · "
                  f"{counters.get('shutdowns',0)}× shutdown · {counters.get('blips',0)}× blips")
@@ -1739,10 +1761,12 @@ def cmd_on():
         return "❌ ESP32 unreachable."
     if prox_status == "unknown":
         return ("⚠️ Couldn't verify the server's state (API unreachable) — "
-                "sending the wake signal anyway.\n\nThe server can take a few "
-                "minutes to come up. Confirmation follows when it's actually online.")
-    return ("✅ Wake commanded.\n\nWake signal sent — the server can take a few"
-            " minutes to come up. Confirmation follows when it's actually online.")
+                "requesting the wake signal anyway.\n\nThe server can take a few "
+                "minutes to come up once power settles. Confirmation follows when"
+                " it's actually online.")
+    return ("✅ Wake commanded.\n\nThe wake signal goes out once power settles —"
+            " the server can take a few minutes to come up. Confirmation follows"
+            " when it's actually online.")
 
 
 def cmd_off():

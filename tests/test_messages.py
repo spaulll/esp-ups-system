@@ -67,7 +67,14 @@ TAXONOMY_SNAPSHOTS = {
         ({}, "🚨 <b>Shutdown Couldn't Be Confirmed</b>\n\nThe server never acknowledged after 6 tries. It may already be off, or the shutdown service is down. The wake-up logic stays armed."),
     ]),
     "wake_sequence_start": ("critical", [
-        ({}, "🟡 <b>Waking the Server</b>\n\nWake-up signal sending now. The server can take a few minutes to come up — confirmation follows when it's actually online."),
+        ({}, "🟡 <b>Preparing to Wake</b>\n\nWaiting for power to settle before sending the wake signal. The server can take a few minutes to come up — confirmation follows when it's actually online."),
+    ]),
+    "wol_dispatched": ("warning", [
+        ({}, "🟡 <b>Wake Signal Sent</b>\n\nPower has settled — wake signal sent to the server. It can take a few minutes to come up; confirmation follows when it's actually online."),
+    ]),
+    "wake_aborted": ("warning", [
+        ({}, "🟡 <b>Wake Cancelled</b>\n\nPower dropped again while waiting for it to settle, so no wake signal was sent and the server stays off.\n\nUse /on again once power is steady."),
+        ({"data": "reason=mains_down"}, "🟡 <b>Wake Cancelled</b>\n\nPower dropped again while waiting for it to settle, so no wake signal was sent and the server stays off.\n\nUse /on again once power is steady."),
     ]),
     "wol_rexmitted": ("warning", [
         ({}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet. Still trying."),
@@ -82,7 +89,7 @@ TAXONOMY_SNAPSHOTS = {
         ({}, "✅ <b>Server Is Back Online</b>\n\nThe server is up and responding."),
     ]),
     "manual_on": ("info", [
-        ({}, "✅ <b>Manual Wake</b>\n\nWake-up signal sent as you asked."),
+        ({}, "✅ <b>Manual Wake</b>\n\nWake requested — waiting for power to settle before sending the wake signal. Confirmation follows when it's actually online."),
     ]),
     "manual_override": ("warning", [
         ({}, "⚠️ <b>Auto-Shutdown Disabled</b>\n\nYou pressed /on during the outage, so the automatic shutdown is suspended. Use /off if you want it down."),
