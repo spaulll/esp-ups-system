@@ -70,6 +70,7 @@ COUNTERS_FILE = os.path.join(STATE_DIR, "daily-counters.json")
 OUTAGE_FILE  = os.path.join(STATE_DIR, "outage.json")
 HISTORY_FILE = os.path.join(STATE_DIR, "outage-history.json")
 MAINS_STABLE_FILE = os.path.join(STATE_DIR, "mains-stable.json")
+PENDING_CONF_FILE = os.path.join(STATE_DIR, "pending-confirmations.json")
 HISTORY_MAX  = 10
 # Sub-WAN_ALERT_MIN_SEC restores are local TCP flaps, not user-meaningful
 # outages (DNS hiccups, single-poll blips). Dropped silently — never notified,
@@ -162,7 +163,9 @@ _esp_state_ts = 0.0         # wall-clock when _esp32_state was last refreshed
 _status_msg_id = None
 _status_last_sent = 0.0
 
-# pending live-command confirmations: cmd -> {"message_id","mins","sent"}
+# pending live-command confirmations: cmd -> {"message_id","label","human","mins","sent"}
+# Persisted to PENDING_CONF_FILE so a restart mid-command can still flip the
+# waiting message to failed/confirmed instead of leaving it waiting forever.
 _pending_conf = {}
 _pending_conf_lock = threading.Lock()
 
@@ -183,6 +186,73 @@ def _save_json(path, data):
         os.replace(tmp, path)
     except Exception as e:
         log.warning(f"failed to persist {path}: {e}")
+
+
+def _persist_pending_conf_locked():
+    """Persist pending confirmations; caller must hold _pending_conf_lock."""
+    entries = []
+    for cmd, conf in _pending_conf.items():
+        if not isinstance(conf, dict):
+            continue
+        entries.append({
+            "cmd": cmd,
+            "message_id": conf.get("message_id"),
+            "label": conf.get("label", "power" if cmd == "mainsdelay" else "internet"),
+            "human": conf.get("human", ""),
+            "mins": conf.get("mins"),
+            "sent": conf.get("sent", 0),
+        })
+    _save_json(PENDING_CONF_FILE, entries)
+
+
+def _load_pending_conf():
+    """Restore pending confirmations after restart; malformed files -> empty."""
+    loaded = {}
+    try:
+        raw = _load_json(PENDING_CONF_FILE, [])
+    except Exception:
+        raw = []
+    if isinstance(raw, dict):
+        items = []
+        if "cmd" in raw:
+            items = [raw]
+        else:
+            for cmd, conf in raw.items():
+                if isinstance(conf, dict):
+                    item = dict(conf)
+                    item.setdefault("cmd", cmd)
+                    items.append(item)
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = []
+    for item in items:
+        try:
+            if not isinstance(item, dict):
+                continue
+            cmd = item.get("cmd")
+            if cmd not in ("mainsdelay", "wantimeout"):
+                continue
+            mid = item.get("message_id")
+            if not isinstance(mid, int) or isinstance(mid, bool):
+                continue
+            sent = float(item.get("sent", 0))
+            mins = int(item.get("mins", 0))
+            if sent <= 0 or sent > time.time() + 300:
+                continue
+            label = item.get("label")
+            if not isinstance(label, str) or not label:
+                label = "power" if cmd == "mainsdelay" else "internet"
+            human = item.get("human")
+            if not isinstance(human, str) or not human:
+                human = f"{mins} min"
+            loaded[cmd] = {"message_id": mid, "label": label, "human": human,
+                           "mins": mins, "sent": sent}
+        except Exception:
+            continue
+    with _pending_conf_lock:
+        _pending_conf.clear()
+        _pending_conf.update(loaded)
 
 def _load_seq():
     global _last_seq
@@ -1149,19 +1219,73 @@ _reconcile_lock = threading.Lock()
 CONFIRM_EVENTS = {"mains_delay_set": "mainsdelay", "wan_timeout_set": "wantimeout"}
 
 
+def _edit_or_replace(message_id, text):
+    """Update a live waiting message; if edit fails, try delete + fresh send.
+
+    Returns True when the user got the update (edit or replacement send).
+    Never raises and never leaves a pending 'waiting…' message as the only
+    outcome when a replacement send can still deliver the truth.
+    """
+    try:
+        if _tg_edit_msg(message_id, text):
+            return True
+    except Exception as e:
+        log.warning(f"telegram edit failed for pending message: {e}")
+    try:
+        if message_id is not None:
+            _tg_del_msg(message_id)
+    except Exception as e:
+        log.warning(f"telegram delete failed for pending message: {e}")
+    try:
+        return _tg_send_msg(text) is not None
+    except Exception as e:
+        log.warning(f"telegram replacement send failed for pending message: {e}")
+        return False
+
+
+def _edit_superseded(message_id, text):
+    """Best-effort update of an older waiting message that was superseded."""
+    try:
+        if _tg_edit_msg(message_id, text):
+            return True
+    except Exception as e:
+        log.warning(f"telegram supersede edit failed: {e}")
+    try:
+        if message_id is not None:
+            _tg_del_msg(message_id)
+    except Exception as e:
+        log.warning(f"telegram supersede delete failed: {e}")
+    return False
+
+
 def _maybe_confirm_pending(evt, data):
-    """If a delay-set command is pending confirmation, edit its live message."""
+    """If a delay-set command is pending confirmation, edit its live message.
+
+    Pending is cleared before trying Telegram so a failed edit can never leave
+    a permanently pending 'waiting…' entry. If the edit fails, replace the
+    message with a fresh confirmation; only when both fail return False so the
+    event falls through to the normal info summary instead of being lost.
+    """
     cmd = CONFIRM_EVENTS.get(evt)
     if not cmd:
         return False
     with _pending_conf_lock:
         conf = _pending_conf.pop(cmd, None)
+        if conf is not None:
+            _persist_pending_conf_locked()
     if not conf:
         return False
-    ok = _tg_edit_msg(conf["message_id"],
-                      f"✅ {conf['label'].capitalize()} delay confirmed: <b>{conf['human']}</b>")
+    text = f"✅ {conf['label'].capitalize()} delay confirmed: <b>{conf['human']}</b>"
+    ok = False
+    try:
+        ok = _edit_or_replace(conf.get("message_id"), text)
+    except Exception as e:
+        log.warning(f"confirming pending {cmd} message failed: {e}")
     if ok:
         log.info(f"confirmed {cmd} -> {conf['human']} (edited live message)")
+    else:
+        log.warning(f"could not update confirmation message for {cmd}; "
+                    f"falling through to info summary")
     return ok
 
 
@@ -1719,20 +1843,37 @@ def cmd_set_delay(cmd, mins_str):
     # can ack within milliseconds via its webhook nudge, and if we register
     # late the event races ahead into the slow info summary. Register first.
     sent_id = _tg_send_msg(f"⏳ Setting {label} delay to <b>{human}</b>… waiting for confirmation")
+    old = None
     if sent_id is not None:
         with _pending_conf_lock:
+            old = _pending_conf.get(cmd)
             _pending_conf[cmd] = {"message_id": sent_id, "label": label,
                                   "human": human, "mins": mins, "sent": time.time()}
+            _persist_pending_conf_locked()
+        if old and old.get("message_id") != sent_id:
+            _edit_superseded(
+                old.get("message_id"),
+                f"⏳ Superseded by newer request — setting {label} delay to "
+                f"<b>{human}</b> now.")
     ok = _esp_command({"cmd": cmd, "minutes": mins})
     if not ok:
         # command failed — edit the waiting message immediately
-        if sent_id is not None:
-            _tg_edit_msg(sent_id,
-                         f"❌ Couldn't reach the sensor to set {label} delay. Use /diag.")
-        else:
-            return "❌ ESP32 unreachable."
         with _pending_conf_lock:
-            _pending_conf.pop(cmd, None)
+            conf = _pending_conf.get(cmd)
+            if conf is not None and conf.get("message_id") == sent_id:
+                _pending_conf.pop(cmd, None)
+                _persist_pending_conf_locked()
+            else:
+                conf = None
+        if conf is not None:
+            text = (f"❌ Couldn't reach the sensor to set {label} delay. Use /diag.")
+            try:
+                if not _tg_edit_msg(sent_id, text):
+                    _tg_send_msg(text)
+            except Exception:
+                log.warning("failed to report unreachable ESP to Telegram")
+        elif sent_id is None:
+            return "❌ ESP32 unreachable."
         return None
     return None   # live message gets edited to "confirmed" when the ESP acks
 
@@ -2057,25 +2198,41 @@ def countdown_updater():
     log.info("countdown updater started")
     while True:
         _beat("countdown")
-        _expire_pending_confirmations()
-        _countdown_tick()
-        _status_live_tick()
+        try:
+            _expire_pending_confirmations()
+        except Exception:
+            log.exception("pending confirmation expiry failed")
+        try:
+            _countdown_tick()
+        except Exception:
+            log.exception("countdown tick failed")
+        try:
+            _status_live_tick()
+        except Exception:
+            log.exception("status live tick failed")
         time.sleep(2)
 
 
-def _expire_pending_confirmations():
+def _expire_pending_confirmations(now=None):
     """Flip stale 'waiting…' command messages to failed after 90s."""
-    now = time.time()
+    now = time.time() if now is None else now
     stale = []
     with _pending_conf_lock:
         for cmd, conf in list(_pending_conf.items()):
-            if now - conf.get("sent", 0) > 90:
+            try:
+                sent = float(conf.get("sent", 0))
+            except Exception:
+                sent = 0
+            if now - sent > 90:
                 stale.append((cmd, conf))
                 _pending_conf.pop(cmd, None)
+        if stale:
+            _persist_pending_conf_locked()
     for cmd, conf in stale:
-        _tg_edit_msg(conf["message_id"],
-                     f"❌ {conf['label'].capitalize()} delay not confirmed — ESP unreachable? "
-                     f"Use /diag to check.")
+        text = (f"❌ {conf.get('label', 'delay').capitalize()} delay not confirmed"
+                f" — ESP unreachable? Use /diag to check.")
+        if not _edit_or_replace(conf.get("message_id"), text):
+            log.warning(f"could not report expired confirmation for {cmd}")
 
 
 # ===================== MAIN =====================
@@ -2084,6 +2241,7 @@ def main():
     _load_counters()
     _load_outage()
     _load_mains_stable()
+    _load_pending_conf()
     for _t in ("reconciler", "telegram", "notify", "countdown"):
         _beat(_t)
     _sd_notify("READY=1")

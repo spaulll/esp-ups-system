@@ -523,3 +523,122 @@ def test_delay_command_reset_case_and_whitespace(pm):
     assert pm.handle_command("/wantimeout", " reset ") is None
     assert sent == [{"cmd": "mainsdelay", "minutes": 5},
                     {"cmd": "wantimeout", "minutes": 10}], sent
+
+
+def test_repeated_delay_command_supersedes_old_waiting(pm):
+    sent = []
+    pm._esp_command = lambda cmd: sent.append(cmd) or True
+
+    def run():
+        assert pm.handle_command("/mainsdelay", "10") is None
+        return dict(pm._pending_conf["mainsdelay"])
+
+    first = run()
+    assert first["mins"] == 10
+    assert pm.handle_command("/mainsdelay", "12") is None
+    with pm._pending_conf_lock:
+        current = dict(pm._pending_conf["mainsdelay"])
+    assert current["mins"] == 12 and current["message_id"] != first["message_id"], current
+    old_edits = [c for c in pm._tg_edit_msg_calls
+                 if c[0] == "edit" and c[1] == first["message_id"]]
+    assert old_edits and "Superseded by newer request" in old_edits[-1][2], old_edits
+    # confirming the newer request edits only the newer live message
+    pm.process_event("mains_delay_set", 9,
+                     {"event": "mains_delay_set", "data": "12min"})
+    conf_edits = [c for c in pm._tg_edit_msg_calls
+                  if c[0] == "edit" and c[1] == current["message_id"]]
+    assert conf_edits and "12 min" in conf_edits[-1][2], conf_edits
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    # persisted file also no longer holds the old request
+    raw = pm._load_json(pm.PENDING_CONF_FILE, [])
+    assert raw == [], raw
+
+
+def test_pending_confirmation_persists_and_restores_after_restart(pm):
+    pm._esp_command = lambda cmd: True
+    assert pm.handle_command("/mainsdelay", "15") is None
+    with pm._pending_conf_lock:
+        original = dict(pm._pending_conf["mainsdelay"])
+    pm._pending_conf.clear()
+    pm._load_pending_conf()
+    with pm._pending_conf_lock:
+        restored = dict(pm._pending_conf["mainsdelay"])
+    assert restored["message_id"] == original["message_id"]
+    assert restored["mins"] == 15 and restored["human"] == "15 min"
+    assert restored["sent"] == original["sent"]
+
+
+def test_restored_pending_expires_after_90s(pm):
+    pm._esp_command = lambda cmd: True
+    assert pm.handle_command("/mainsdelay", "15") is None
+    with pm._pending_conf_lock:
+        sent_at = pm._pending_conf["mainsdelay"]["sent"]
+        mid = pm._pending_conf["mainsdelay"]["message_id"]
+    pm._pending_conf.clear()
+    pm._load_pending_conf()
+    pm._expire_pending_confirmations(now=sent_at + 91)
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    edits = [c for c in pm._tg_edit_msg_calls if c[0] == "edit" and c[1] == mid]
+    assert edits and "not confirmed" in edits[-1][2], edits
+
+
+def test_confirmation_edit_failure_falls_back_to_fresh_send(pm):
+    pm._esp_command = lambda cmd: True
+    assert pm.handle_command("/mainsdelay", "12") is None
+    pm.tg_edit_msg_fail = True
+    pm.process_event("mains_delay_set", 1,
+                     {"event": "mains_delay_set", "data": "12min"})
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    sends = [c[1] for c in pm._tg_send_msg_calls if c[0] == "send"]
+    assert any("delay confirmed" in t and "12 min" in t for t in sends), sends
+    with pm._notify_lock:
+        assert pm._info_pending is None, "fallback sent, no duplicate summary"
+
+
+def test_confirmation_total_edit_and_send_failure_falls_through(pm, wait_for):
+    pm._esp_command = lambda cmd: True
+    assert pm.handle_command("/mainsdelay", "12") is None
+    pm.tg_edit_msg_fail = True
+    pm.tg_send_msg_fail = True
+    pm.process_event("mains_delay_set", 1,
+                     {"event": "mains_delay_set", "data": "12min"})
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    assert wait_for(lambda: pm._info_pending is not None
+                    and any("Power Delay Updated" in t
+                            for t in pm._info_pending["events"])), pm._info_pending
+
+
+def test_confirmation_after_expiry_falls_through_to_info(pm, wait_for):
+    pm._esp_command = lambda cmd: True
+    assert pm.handle_command("/mainsdelay", "12") is None
+    with pm._pending_conf_lock:
+        sent_at = pm._pending_conf["mainsdelay"]["sent"]
+    pm._expire_pending_confirmations(now=sent_at + 91)
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    pm._tg_edit_msg_calls.clear()
+    pm.process_event("mains_delay_set", 1,
+                     {"event": "mains_delay_set", "data": "12min"})
+    assert pm._tg_edit_msg_calls == [], "expired request must not edit as confirmed"
+    assert wait_for(lambda: pm._info_pending is not None
+                    and any("Power Delay Updated" in t
+                            for t in pm._info_pending["events"])), pm._info_pending
+
+
+def test_malformed_pending_conf_file_does_not_crash(pm):
+    with open(pm.PENDING_CONF_FILE, "w") as f:
+        f.write("{not valid json")
+    pm._load_pending_conf()
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    with open(pm.PENDING_CONF_FILE, "w") as f:
+        f.write('[1, "x", {"cmd": "mainsdelay", "message_id": "bad"},'
+                ' {"cmd": "unknown", "message_id": 3, "sent": 1}]')
+    pm._load_pending_conf()
+    with pm._pending_conf_lock:
+        assert pm._pending_conf == {}
+    pm._expire_pending_confirmations()
