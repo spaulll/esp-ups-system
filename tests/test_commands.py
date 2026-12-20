@@ -368,3 +368,19 @@ def test_on_ack_sets_expectations(pm):
     assert "Wake commanded" in reply, reply
     assert "few minutes" in reply, reply
     assert "onfirmation follows" in reply, reply
+
+def test_status_and_diag_tolerate_legacy_or_invalid_wan_probe_fields(pm):
+    """Pi must render legacy /state without wanProbeValid/wanProbeAtMs and
+    tolerate additive fields, including an explicitly invalid probe."""
+    pm._pve_probe = lambda: ("up", 3600, "1h")
+    legacy = {"mainsUp": True, "wanUp": True, "fw": "V9.0"}
+    for state in (
+        legacy,
+        {**legacy, "wanProbeValid": True, "wanProbeAtMs": 1234},
+        {**legacy, "wanProbeValid": False, "wanProbeAtMs": 0},
+        {**legacy, "wanProbeValid": False, "wanUp": False},
+    ):
+        pm._esp32_state = state
+        status = pm.cmd_status()
+        diag = pm.cmd_diag()
+        assert "WAN" in status and "WAN" in diag, (state, status, diag)
