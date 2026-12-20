@@ -75,6 +75,9 @@ HISTORY_MAX  = 10
 # outages (DNS hiccups, single-poll blips). Dropped silently — never notified,
 # never recorded in /history.
 WAN_ALERT_MIN_SEC = 60
+# A Pi-probed WAN confirm is pending until the ESP confirms via a wan_down
+# event or /state's confirmed field; bounded so a lost confirm cannot wedge.
+WAN_CONFIRM_PENDING_TTL = 120
 # Per-target budget for the Pi-side WAN double-check (IP probe + web probe
 # run sequentially, so a suspect costs at most ~2x this on the reconciler).
 WAN_PROBE_TIMEOUT = 5
@@ -125,14 +128,16 @@ _mains_last_src = None
 # Poll skew budget for the reconcile heal below (poll is 15s + jitter).
 _STABLE_SKEW_SEC = 30
 
-# WAN double-check bookkeeping: True once the Pi has confirmed (or adopted)
-# the current WAN outage and alerted the user. Guards against double alerts
-# when the ESP re-emits (reboot -> re-suspect -> re-confirm) and lets a
-# repeat wan_suspect re-arm the ESP quietly instead of re-notifying.
-# Cleared by wan_restored / wan_cleared. In-memory only, like the mains
-# countdown card: a Pi restart mid-outage stays silent until the next event,
-# exactly as a consumed mains_down does today.
+# WAN double-check bookkeeping. `_wan_confirmed` is True only once the ESP
+# has confirmed the current WAN outage (wan_down event or /state latch) and
+# we alerted/opened history. `_wan_pending` is a bounded probe->confirm
+# handoff: both Pi probes failed and we asked the ESP to confirm, but the
+# ESP has not confirmed yet (no alert/history/latch until it does). Pending
+# is cleared by wan_cleared / wan_restored / esp_booted / online_confirmed,
+# the next suspect, or a 120s TTL. `_wan_confirmed` is cleared by
+# wan_restored / wan_cleared / esp_booted / online_confirmed.
 _wan_confirmed = False
+_wan_pending = None
 
 # notification engine
 _notify_queue = []          # list of (event_key, class, payload_dict)
@@ -1123,51 +1128,102 @@ def _wan_probe_web(timeout=WAN_PROBE_TIMEOUT):
         return False
 
 
-def _handle_wan_suspect(seq, data):
-    """Pi half of the WAN handshake: double-check, then confirm or clear.
+def _clear_wan_pending(reason):
+    """Drop an unconfirmed WAN handoff (no alert/history was opened for it)."""
+    global _wan_pending
+    if _wan_pending is not None:
+        log.info(f"wan pending confirmation cleared ({reason})")
+        _wan_pending = None
 
-    Both probes must fail to confirm (either succeeding means usable
-    internet — e.g. DNS down but IP egress alive is NOT a shutdown cause).
+
+def _wan_pending_expired(now=None):
+    if _wan_pending is None:
+        return False
+    now = time.time() if now is None else now
+    try:
+        sent_at = float(_wan_pending.get("at", 0))
+    except Exception:
+        return True
+    return (now - sent_at) > WAN_CONFIRM_PENDING_TTL
+
+
+def _confirm_wan_outage(seq=None, data=None):
+    """Latch, record, and alert a confirmed WAN outage exactly once."""
+    global _wan_confirmed, _wan_pending
+    if _wan_confirmed:
+        log.debug(f"dropping duplicate wan_down (seq={seq})")
+        return
+    _wan_confirmed = True
+    _wan_pending = None
+    _history_open("wan")
+    klass, fmt = EVENT_TAXONOMY["wan_down"]
+    notify_event("wan_down", klass, fmt(data or {}))
+
+
+def _maybe_adopt_wan_confirmed_from_state(state):
+    """Resolve a pending WAN confirmation from ESP /state (authoritative).
+
+    `wanDownNotified` is the explicit confirmed latch; `wanFailSinceMs` keeps
+    older firmware compatible. Never alerts unless this Pi had a pending
+    confirm, so unrelated /state polls stay quiet.
+    """
+    global _wan_pending
+    if _wan_confirmed or _wan_pending is None or not isinstance(state, dict):
+        return
+    confirmed = bool(state.get("wanDownNotified"))
+    if not confirmed:
+        try:
+            confirmed = (state.get("wanFailSinceMs", 0) or 0) > 0
+        except Exception:
+            confirmed = False
+    if confirmed:
+        seq = _wan_pending.get("seq") if isinstance(_wan_pending, dict) else None
+        _confirm_wan_outage(seq=seq, data={})
+        return
+    if _wan_pending_expired():
+        log.warning("wan pending confirmation expired without ESP confirmation")
+        _wan_pending = None
+
+
+def _handle_wan_suspect(seq, data):
+    """Pi half of the WAN handshake: double-check, then ask ESP to confirm.
+
+    Both probes must fail before we ask the ESP to latch confirmed-down.
+    The Pi does NOT alert / open history / latch `_wan_confirmed` until the
+    ESP confirms via `wan_down` or `/state`'s confirmed field — a confirm
+    arriving after recovery therefore can't create a false alert/latch.
     Runs synchronously: worst case ~2x WAN_PROBE_TIMEOUT on the reconciler,
     and a wedged Pi is covered by the ESP's auto-confirm anyway.
     """
-    global _wan_confirmed
+    global _wan_pending
     if _wan_confirmed:
         # Already alerted for this outage; the ESP likely rebooted and lost
         # its latch (re-suspect). Quietly re-arm it — never re-notify.
+        _wan_pending = None
         if not _esp_command({"cmd": "wan_confirm"}):
             log.error(f"wan re-confirm failed (seq={seq})")
         return
+    # A fresh suspect supersedes any older unconfirmed attempt.
+    _wan_pending = None
     ip_ok = _wan_probe_ip()
     web_ok = _wan_probe_web()
     if not ip_ok and not web_ok:
-        _wan_confirmed = True
-        _history_open("wan")
+        _wan_pending = {"at": time.time(), "seq": seq}
         if not _esp_command({"cmd": "wan_confirm"}):
             log.error(f"wan_confirm failed (seq={seq}) — ESP auto-confirms on Pi silence")
-        klass, fmt = EVENT_TAXONOMY["wan_down"]
-        notify_event("wan_down", klass, fmt(data))
-    else:
-        # False alarm (ESP-local glitch): stand the ESP down, log only —
-        # no alert, no /history entry.
-        if not _esp_command({"cmd": "wan_clear"}):
-            log.error(f"wan_clear failed (seq={seq})")
-        _wan_confirmed = False
-        log.info(f"wan suspect cleared as false alarm "
-                 f"(seq={seq} ip_ok={ip_ok} web_ok={web_ok})")
+        return
+    # False alarm (ESP-local glitch): stand the ESP down, log only —
+    # no alert, no /history entry.
+    if not _esp_command({"cmd": "wan_clear"}):
+        log.error(f"wan_clear failed (seq={seq})")
+    log.info(f"wan suspect cleared as false alarm "
+             f"(seq={seq} ip_ok={ip_ok} web_ok={web_ok})")
 
 
 def _handle_wan_down(seq, data):
     """ESP latched confirmed WAN-down (Pi command, or auto-confirm while
     this Pi was deaf). Alert unless we already did at confirm time."""
-    global _wan_confirmed
-    if _wan_confirmed:
-        log.debug(f"dropping duplicate wan_down (seq={seq})")
-        return
-    _wan_confirmed = True
-    _history_open("wan")
-    klass, fmt = EVENT_TAXONOMY["wan_down"]
-    notify_event("wan_down", klass, fmt(data))
+    _confirm_wan_outage(seq=seq, data=data)
 
 
 def process_event(evt, seq, data):
@@ -1189,6 +1245,7 @@ def process_event(evt, seq, data):
         return
     if evt == "wan_cleared":
         _wan_confirmed = False
+        _clear_wan_pending("wan_cleared event")
         log.info(f"wan suspect cleared by ESP (seq={seq})")
         return
     # A wake/reboot ends the current WAN-outage memory. If we kept the
@@ -1196,6 +1253,7 @@ def process_event(evt, seq, data):
     # and go completely silent (no alert, no history entry).
     if evt in ("online_confirmed", "esp_booted"):
         _wan_confirmed = False
+        _clear_wan_pending(f"{evt} event")
     # Sub-threshold WAN restores are TCP flaps, not user-meaningful outages
     # (tonight's 14s "Internet Restored" with no outage anyone noticed).
     # Dropped silently: no message AND no /history entry (the shutdown's
@@ -1205,6 +1263,7 @@ def process_event(evt, seq, data):
         if secs is not None and secs < WAN_ALERT_MIN_SEC:
             log.debug(f"dropping sub-threshold {evt} ({secs}s, seq={seq})")
             _wan_confirmed = False
+            _clear_wan_pending("wan_restored event")
             _history_close(secs, min_sec=WAN_ALERT_MIN_SEC)
             return
     taxonomy = EVENT_TAXONOMY.get(evt)
@@ -1237,6 +1296,7 @@ def process_event(evt, seq, data):
         _save_outage()
     elif evt == "wan_restored":
         _wan_confirmed = False
+        _clear_wan_pending("wan_restored event")
         _history_close(_event_downtime_sec(data), min_sec=WAN_ALERT_MIN_SEC)
     if evt in VERIFY_ONLINE:
         # Single online voice: the ESP's own liveness message would double
@@ -1286,6 +1346,7 @@ def _reconcile_once():
                 _last_seq = esp_seq
                 _save_seq()
             _track_mains_stable_from_esp(state)
+            _maybe_adopt_wan_confirmed_from_state(state)
             if announced:
                 notify_event("sensor_back", "info",
                              "🟢 <b>Sensor Back</b>\n\nESP32 reachable again — monitoring resumed.")
