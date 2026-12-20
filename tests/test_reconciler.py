@@ -22,6 +22,7 @@ def test_processes_unseen_events_exactly_once(pm):
 
 
 def test_seq_gap_triggers_event_log_gap_warning(pm, wait_for):
+    pm._save_seq()  # existing seq file -> not first-run seeding
     stub_esp(pm, state={"mainsUp": True, "wanUp": True, "seq": 10},
              events=[{"seq": 10, "event": "mains_down", "uptimeMs": 0, "data": "mins=5"}])
     pm.reconcile_once()
@@ -119,6 +120,7 @@ def test_bad_event_does_not_kill_reconciler(pm, wait_for):
     def boom(d):
         raise RuntimeError("boom")
     pm.EVENT_TAXONOMY["mains_down"] = ("critical", boom)
+    pm._save_seq()  # existing seq file -> not first-run seeding
     stub_esp(pm, state={"mainsUp": False, "wanUp": True, "seq": 2},
              events=[{"seq": 1, "event": "mains_down", "data": "mins=5"},
                      {"seq": 2, "event": "shutdown_mains_start", "data": ""}])

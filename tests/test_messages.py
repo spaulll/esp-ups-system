@@ -1,0 +1,172 @@
+"""Message snapshots for user-visible taxonomy output (Phase 0.3 baseline).
+
+These are characterization snapshots of exact rendered strings. Any
+hardening phase that intentionally changes a message, escaping rule, or
+attempt wording must update its snapshot in the same commit so every UX
+change is explicit and reviewed.
+"""
+import pytest
+
+# event -> (expected class, [({payload}, expected rendered message), ...])
+TAXONOMY_SNAPSHOTS = {
+    "esp_booted": ("info", [
+        ({}, "🟢 <b>Sensor Online</b>\n\nUPS monitor started and is watching power now."),
+        ({"data": "poweron"}, "🟢 <b>Sensor Online</b>\n\nUPS monitor started and is watching power now.\nReason: power-on"),
+        ({"data": "task_wdt"}, "🟢 <b>Sensor Online</b>\n\nUPS monitor started and is watching power now.\nReason: a watchdog timer"),
+    ]),
+    "mains_blip": ("info", [
+        ({}, "⚡ <b>Power Blip</b>\n\nA brief power dip was detected. No action needed — power recovered on its own."),
+        ({"data": "1x"}, "⚡ <b>Power Blip</b>\n\nA brief power dip was detected (1 time). No action needed — power recovered on its own."),
+        ({"data": "2x"}, "⚡ <b>Power Blip</b>\n\nA brief power dip was detected (2 times). No action needed — power recovered on its own."),
+    ]),
+    "mains_down": ("critical", [
+        ({}, "🔴 <b>Utility Power Lost</b>\n\nThe server will shut down in a few minutes if power doesn't return.\n\nTap /status to watch the countdown."),
+        ({"data": "mins=5"}, "🔴 <b>Utility Power Lost</b>\n\nThe server will shut down in 5 minutes if power doesn't return.\n\nTap /status to watch the countdown."),
+        ({"data": "mins=1"}, "🔴 <b>Utility Power Lost</b>\n\nThe server will shut down in 1 minute if power doesn't return.\n\nTap /status to watch the countdown."),
+    ]),
+    "mains_restored": ("critical", [
+        ({}, "🟢 <b>Power Restored</b>\n\nUtility power is back.\nMonitoring back to normal."),
+        ({"data": "downtimeMs=125000"}, "🟢 <b>Power Restored</b>\n\nUtility power is back. It was out for 2m 5s.\nMonitoring back to normal."),
+        ({"data": "garbage"}, "🟢 <b>Power Restored</b>\n\nUtility power is back.\nMonitoring back to normal."),
+    ]),
+    "wan_restored": ("critical", [
+        ({}, "🟢 <b>Internet Restored</b>\n\nThe internet connection is back.\nMonitoring back to normal."),
+        ({"data": "downtimeMs=125000"}, "🟢 <b>Internet Restored</b>\n\nThe internet connection is back. It was out for 2m 5s.\nMonitoring back to normal."),
+        ({"data": "garbage"}, "🟢 <b>Internet Restored</b>\n\nThe internet connection is back.\nMonitoring back to normal."),
+    ]),
+    "wan_down": ("critical", [
+        ({}, "🌐 <b>Internet Down — Confirmed</b>\n\nThe internet has been down for about a minute (double-checked). The server will shut down in ~10 minutes if it does not return."),
+        ({"data": "src=auto"}, "🌐 <b>Internet Down — Confirmed</b>\n\nThe internet has been down for about a minute (double-checked). The server will shut down in ~10 minutes if it does not return."),
+    ]),
+    "shutdown_mains_start": ("critical", [
+        ({}, "🔴 <b>Shutting Down — Power Timeout</b>\n\nPower has been out past the limit. Sending shutdown to the server now."),
+    ]),
+    "shutdown_wan_start": ("critical", [
+        ({}, "🔴 <b>Shutting Down — No Internet</b>\n\nInternet has been down past the limit. Sending shutdown to the server now."),
+    ]),
+    "shutdown_manual_start": ("critical", [
+        ({}, "🔴 <b>Shutting Down — Manual</b>\n\nYou asked for shutdown. Server going down now.\n\nUse /on to wake it later."),
+    ]),
+    "shutdown_webhook_ok": ("info", [
+        ({}, "✅ Shutdown request accepted by the server."),
+    ]),
+    "shutdown_webhook_failed": ("warning", [
+        ({}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer — retrying."),
+        ({"data": "attempt=1"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer (attempt attempt=1) — retrying."),
+        ({"data": "attempt=3"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer (attempt attempt=3) — retrying."),
+        ({"data": "attempt=6"}, "⚠️ <b>Shutdown Not Acknowledged</b>\n\nServer didn't answer (attempt attempt=6) — retrying."),
+    ]),
+    "shutdown_complete": ("info", [
+        ({}, "🔄 <b>Shutdown In Progress</b>\n\nThe server acknowledged the shutdown request and is powering off. This can take a few minutes — confirmation follows when it's actually offline."),
+    ]),
+    "webhook_gave_up": ("critical", [
+        ({}, "🚨 <b>Shutdown Couldn't Be Confirmed</b>\n\nThe server never acknowledged after 6 tries. It may already be off, or the shutdown service is down. The wake-up logic stays armed."),
+    ]),
+    "wake_sequence_start": ("critical", [
+        ({}, "🟡 <b>Waking the Server</b>\n\nWake-up signal sending now. The server can take a few minutes to come up — confirmation follows when it's actually online."),
+    ]),
+    "wol_rexmitted": ("warning", [
+        ({}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet. Still trying."),
+        ({"data": "attempt=1/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet (attempt=1/5). Still trying."),
+        ({"data": "attempt=2/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet (attempt=2/5). Still trying."),
+        ({"data": "attempt=5/5"}, "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn't come up yet (attempt=5/5). Still trying."),
+    ]),
+    "wake_failed": ("critical", [
+        ({}, "🚨 <b>Server Didn't Wake</b>\n\nAfter 5 wake attempts the server is still off. It needs manual attention.\n\nTry /on once it has power."),
+    ]),
+    "online_confirmed": ("critical", [
+        ({}, "✅ <b>Server Is Back Online</b>\n\nThe server is up and responding."),
+    ]),
+    "manual_on": ("info", [
+        ({}, "✅ <b>Manual Wake</b>\n\nWake-up signal sent as you asked."),
+    ]),
+    "manual_override": ("warning", [
+        ({}, "⚠️ <b>Auto-Shutdown Disabled</b>\n\nYou pressed /on during the outage, so the automatic shutdown is suspended. Use /off if you want it down."),
+        ({"data": "suppress_auto_shutdown"}, "⚠️ <b>Auto-Shutdown Disabled</b>\n\nYou pressed /on during the outage, so the automatic shutdown is suspended. Use /off if you want it down."),
+    ]),
+    "gpio_test": ("info", [
+        ({}, "🧪 <b>Bench Test</b>\n\nMains input test applied: value set."),
+        ({"data": "value=1"}, "🧪 <b>Bench Test</b>\n\nMains input test applied: simulated power loss."),
+        ({"data": "value=0"}, "🧪 <b>Bench Test</b>\n\nMains input test applied: simulated power present."),
+        ({"data": "value=-1"}, "🧪 <b>Bench Test</b>\n\nMains input test applied: real input restored."),
+    ]),
+    "power_unstable": ("warning", [
+        ({}, "⚠️ <b>Power is unstable</b>\n\nThe electricity keeps going on and off. I've left the server OFF until the power settles, so the UPS battery isn't wasted.\nI'll boot it automatically once power stays steady for a few minutes."),
+    ]),
+    "mains_delay_set": ("info", [
+        ({}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits the new delay after power loss."),
+        ({"data": "12min"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12min after power loss."),
+        ({"data": "mins=18"}, "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 18 minutes after power loss."),
+    ]),
+    "wan_timeout_set": ("info", [
+        ({}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits the new delay."),
+        ({"data": "15min"}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits 15min."),
+        ({"data": "mins=15"}, "⏱️ <b>Internet Delay Updated</b>\n\nShutdown after internet loss now waits 15 minutes."),
+    ]),
+}
+
+
+def test_snapshots_cover_entire_taxonomy(pm):
+    assert set(TAXONOMY_SNAPSHOTS) == set(pm.EVENT_TAXONOMY)
+
+
+@pytest.mark.parametrize("event", sorted(TAXONOMY_SNAPSHOTS))
+def test_taxonomy_class_and_message_snapshots(pm, event):
+    expected_class, cases = TAXONOMY_SNAPSHOTS[event]
+    klass, fmt = pm.EVENT_TAXONOMY[event]
+    assert klass == expected_class, event
+    for payload, expected in cases:
+        assert fmt(payload) == expected, (event, payload)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("didn't", "didn&#x27;t"),
+    ("A & B", "A &amp; B"),
+    ("A & B \"C\"", "A &amp; B &quot;C&quot;"),
+    ("<script>", "&lt;script&gt;"),
+    ("<b>ok</b> & didn't", "<b>ok</b> &amp; didn&#x27;t"),
+])
+def test_tg_sanitize_escaping_snapshots(pm, raw, expected):
+    assert pm._tg_sanitize(raw) == expected
+
+
+@pytest.mark.parametrize("event,payload,expected", [
+    ("mains_blip", {"data": "2x & <script>"},
+     "⚡ <b>Power Blip</b>\n\nA brief power dip was detected"
+     " (2x &amp; &lt;script&gt;). No action needed — power recovered on its own."),
+    ("gpio_test", {"data": "value=1 & <script>"},
+     "🧪 <b>Bench Test</b>\n\nMains input test applied: value=1 &amp; &lt;script&gt;."),
+    ("mains_delay_set", {"data": "12<&>"},
+     "⏱️ <b>Power Delay Updated</b>\n\nAuto-shutdown now waits 12&lt;&amp;&gt; after power loss."),
+    ("wol_rexmitted", {"data": "attempt=<2>&\""},
+     "📡 <b>Wake Signal Re-sent</b>\n\nServer hasn&#x27;t come up yet"
+     " (attempt=&lt;2&gt;&amp;&quot;). Still trying."),
+])
+def test_event_message_escaping_snapshot(pm, event, payload, expected):
+    """Device data flowing through a formatter is escaped exactly once."""
+    _klass, fmt = pm.EVENT_TAXONOMY[event]
+    assert pm._tg_sanitize(fmt(payload)) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("mins=18", "18 minutes"),
+    ("12min", "12min"),
+    ("12 min", "12 min"),
+    ("12", "12 minutes"),
+    ("1", "1 minute"),
+    (" 8 ", "8 minutes"),
+    ("0", "0 minutes"),
+    ("bogus<&>", "bogus<&>"),
+])
+def test_parse_mins_baseline_snapshot(pm, raw, expected):
+    assert pm._parse_mins(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("1x", "1 time"),
+    ("2x", "2 times"),
+    ("0x", "0 times"),
+    ("junk<&>", "junk<&>"),
+])
+def test_parse_blip_baseline_snapshot(pm, raw, expected):
+    assert pm._parse_blip(raw) == expected
