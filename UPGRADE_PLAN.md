@@ -185,7 +185,7 @@ ups-system/
 ## Phase 4 — UX Polish + Observability
 
 - [x] Message taxonomy (Appendix A) enforced from a single severity table — TG formatting and ntfy priority derived from it (`EVENT_TAXONOMY` in `pi/ups-monitor.py`, verified by pytest)
-- [x] pytest in `tests/`: event classification, coalescer, reconciler seq logic, command parsing, hardening regression coverage (no hardware needed, runs in builder LXC / CI) — 343 tests green
+- [x] pytest in `tests/`: event classification, coalescer, reconciler seq logic, command parsing, hardening regression coverage (no hardware needed, runs in builder LXC / CI) — 368 tests green
 - [x] Daily counters survive Pi restarts (already file-backed) and date-rollover correctly (`_load_counters`/`_bump_counter` reset-on-rollover, pytest-covered)
 - [x] `/diag` v2: GPIO last-change age (`mainsStableSinceMs` → "last change Xm") + WOL attempt stats (`wolAttempts` this cycle, `wolRexmit` counter) — live in `cmd_diag`, pytest-covered
 
@@ -306,8 +306,10 @@ OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 # Rollback = git checkout <old tag> + re-run this script.
 ```
 
-> OTA upload receives `OTA_PASSWORD` only in the `pio` upload process environment
-> (`firmware/platformio.ini` expands `${sysenv.OTA_PASSWORD}`); the deploy script
+> OTA upload receives `OTA_PASSWORD` only in the `pio` upload process
+> environment; `firmware/platformio.ini`'s custom `upload_command` runs
+> `firmware/ota_upload.py`, which reads the env var in-process and calls
+> `espota.serve()` directly (never in argv or upload logs). The deploy script
 > itself never places the secret on its command line.
 
 ### 7.3 Rollout discipline

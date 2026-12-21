@@ -55,8 +55,9 @@ curl -sf -m 5 "http://$ESP/state" -o "$TMP/state.json"
 python3 scripts/ota_preflight.py "$TMP/state.json"
 
 echo "==> 4. OTA push"
-# platformio.ini expands ${sysenv.OTA_PASSWORD}; expose it only to the
-# upload process as env (keeps the password out of our pio argv).
+# platformio.ini uses the custom in-process uploader (ota_upload.py):
+# OTA_PASSWORD is read from env inside that Python process and passed straight
+# to espota.serve() — never on a command line or in upload logs.
 OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 
 echo "==> 5. Verify"

@@ -40,7 +40,7 @@ Wall mains ──→ 5V USB adapter ──→ PC817 optocoupler ──→ ESP32 
 | Area | Status |
 |---|---|
 | Firmware v2 (GPIO D13, V9 stability rules, event ledger, WOL/shutdown) | ✅ Implemented — RAM PlatformIO build clean |
-| Pi control plane (reconciler, Telegram/ntfy, PVE verification) | ✅ Implemented — 343 pytest green |
+| Pi control plane (reconciler, Telegram/ntfy, PVE verification) | ✅ Implemented — 368 pytest green |
 | Optocoupler hardware bring-up | ✅ Wired, verified — 20/20 matrix passed |
 | Production hardening (`TODO.md` Phases 0–3) | ✅ Implemented and committed |
 | Documentation + automated verification (`TODO.md` Phase 4) | ✅ Docs synced, automated checks green |
@@ -61,8 +61,9 @@ Secrets live only in a git-ignored `.env` (chmod 600, template `.env.example`).
 Sources carry `__PLACEHOLDER__` tokens. Deploy scripts parse `.env` with
 `scripts/load_env.py` (no shell evaluation), export values only to the
 short-lived step that needs them (`inject.py` subshell; `OTA_PASSWORD` only
-to the `pio` upload process), build injected copies in `/dev/shm`, and clean
-them up on exit. Cred-embedded code and firmware binaries are never persisted
+to the `pio` upload process, whose custom in-process uploader reads it from
+env — never argv or upload logs), build injected copies in `/dev/shm`, and
+clean them up on exit. Cred-embedded code and firmware binaries are never persisted
 on this machine.
 
 Deploy hardening: the Pi monitor is installed root:root `0700`, backups are
