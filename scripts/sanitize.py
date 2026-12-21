@@ -21,10 +21,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", ".pio", "__pycache__", "artifacts", "node_modules", ".venv"}
 SCAN_EXT = {".py", ".cpp", ".h", ".hpp", ".md", ".sh", ".ini", ".txt",
-            ".service", ".env"}
-SCAN_FILES = {".gitignore"}
-# .env.example is a format template by policy — never holds real secrets.
-SKIP_FILES = {".env.example"}
+            ".service", ".env", ".json", ".yaml", ".yml", ".toml",
+            ".conf", ".cfg"}
+# Common extensionless config/build files worth scanning. `.env` itself is
+# deliberately excluded (real values live only there, outside git); the
+# template `.env.example` is skipped by policy.
+SCAN_FILES = {".gitignore", ".dockerignore", "Dockerfile", "Containerfile",
+              "Makefile", "Procfile", "Vagrantfile", "Jenkinsfile",
+              "Rakefile", "Gemfile", "Brewfile", "Pipfile", "Caddyfile",
+              "CODEOWNERS", "LICENSE", "NOTICE"}
+# `.env.example` is a format template by policy — never holds real secrets.
+SKIP_FILES = {".env.example", ".env"}
 
 # (label, compiled regex, replacement) — specific rules BEFORE generic ones.
 RULES = [
