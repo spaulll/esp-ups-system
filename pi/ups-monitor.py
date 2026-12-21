@@ -1309,22 +1309,36 @@ def _strip_html(text):
     return html.unescape(text)
 
 
-_SAFE_TAGS = re.compile(r"</?(b|i|u|s|code|pre|a)(\s[^>]*)?>")
+_SAFE_TAGS = re.compile(r"<(/?)(b|i|u|s|code|pre)>")
 
 def _tg_sanitize(text):
     """Escape anything that would break Telegram's HTML parse mode.
 
-    Allows our own simple formatting tags; escapes any other '<', '>' or '&'
-    so a stray character in device data can never make Telegram reject the
-    message (which would silently fall back to ntfy).
+    Allows only our exact simple formatting tags (no attributes), escapes any
+    other '<', '>' or '&', and auto-closes tags left open. Stray or malformed
+    device data can never make Telegram reject the message (which would
+    silently fall back to ntfy).
     """
     out = []
     pos = 0
+    stack = []
     for m in _SAFE_TAGS.finditer(text):
         out.append(html.escape(text[pos:m.start()]))
-        out.append(m.group(0))
+        closing = bool(m.group(1))
+        tag = m.group(2)
+        if closing:
+            if stack and stack[-1] == tag:
+                stack.pop()
+                out.append(m.group(0))
+            else:
+                out.append(html.escape(m.group(0)))
+        else:
+            stack.append(tag)
+            out.append(m.group(0))
         pos = m.end()
     out.append(html.escape(text[pos:]))
+    if stack:
+        out.append("".join(f"</{t}>" for t in reversed(stack)))
     return "".join(out)
 
 

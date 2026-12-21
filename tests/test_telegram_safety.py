@@ -132,3 +132,13 @@ def test_diag_sensor_blind_shows_banner_and_no_live_green_power_rows(pm):
     assert "🟢" not in mains_line and "cached" in mains_line, mains_line
     assert "🟢" not in wan_line and "cached" in wan_line, wan_line
     assert "🟡" in node_line and "UNAVAILABLE" in node_line, node_line
+
+
+def test_sanitize_rejects_attributes_and_balances_tags(pm):
+    out = pm._tg_sanitize(
+        '<b onclick="x">hi</b> <a href="https://x">y</a> <code>open')
+    assert "<b onclick" not in out and "<a href" not in out, out
+    assert out.startswith("&lt;b onclick=&quot;x&quot;&gt;hi&lt;/b&gt;"), out
+    assert "&lt;a href=&quot;https://x&quot;&gt;y&lt;/a&gt;" in out, out
+    assert out.endswith("<code>open</code>"), out
+    assert pm._tg_sanitize("</b> stray") == "&lt;/b&gt; stray"
