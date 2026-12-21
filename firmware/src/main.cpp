@@ -387,11 +387,32 @@ void addEvent(const char* evt) {
 }
 
 // ==================== NOTIFY PI (fast-path nudge) ====================
+// Percent-encode query values so tokens with URL-special characters (+, &,
+// %, #, =, spaces, ...) survive the Pi's urllib.parse.parse_qs() unchanged.
+String urlEncode(const char* s) {
+  static const char HEX_DIGITS[] = "0123456789ABCDEF";
+  String out;
+  if (!s) return out;
+  for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+    unsigned char c = *p;
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += HEX_DIGITS[c >> 4];
+      out += HEX_DIGITS[c & 0x0F];
+    }
+  }
+  return out;
+}
+
 void notifyPi(const char* evt, uint32_t seq) {
   if (WiFi.status() != WL_CONNECTED) return;
   WiFiClient c;
   HTTPClient http;
-  String url = String(PI_NOTIFY_URL) + "?event=" + evt + "&seq=" + String(seq) + "&token=" + NOTIFY_TOKEN;
+  String url = String(PI_NOTIFY_URL) + "?event=" + urlEncode(evt) +
+               "&seq=" + String(seq) + "&token=" + urlEncode(NOTIFY_TOKEN);
   http.begin(c, url);
   http.setConnectTimeout(1500);   // don't stall the main loop on a dead Pi
   http.setTimeout(1500);
