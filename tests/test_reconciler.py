@@ -165,3 +165,99 @@ def test_reconcile_stamps_esp_state_time(pm):
     pm.reconcile_once()
     assert pm._esp_state_ts >= before, \
         f"_esp_state_ts not stamped (still {pm._esp_state_ts})"
+
+
+def test_reconcile_ignores_non_object_state_without_crashing(pm):
+    """Valid JSON with the wrong top-level shape must count as a failed poll,
+    never raise into the reconciler loop."""
+    called = []
+    pm._esp_state = lambda: ["not", "a", "dict"]
+    pm._esp_events = lambda since: called.append(since) or []
+    pm.reconcile_once()
+    assert pm._sensor_dead_since is not None
+    assert pm._esp32_state == {}
+    assert called == []
+
+
+def test_reconcile_malformed_state_seq_does_not_block_events(pm, wait_for):
+    """A bad /state seq must not raise before /events is polled or reset the
+    ledger mark to zero (which would replay the ring buffer)."""
+    pm._last_seq = 5
+    pm._seq_loaded = True
+    pm._save_seq()
+    stub_esp(pm, state={"mainsUp": True, "wanUp": True, "seq": "garbage"},
+             events=[{"seq": 6, "event": "mains_down", "data": "mins=5"}])
+    pm.reconcile_once()
+    assert pm._last_seq == 6
+    assert wait_for(lambda: any("Utility Power Lost" in d[1]
+                                for d in pm.delivered)), pm.delivered
+
+
+def test_reconcile_unseeded_malformed_seq_skips_ring_history(pm):
+    """No valid seq on first run -> skip events rather than replay from 0."""
+    pm._seq_loaded = False
+    pm._last_seq = 0
+    pm._esp_state = lambda: {"mainsUp": True, "wanUp": True, "seq": "bad"}
+    pm._esp_events = lambda since: [
+        {"seq": 1, "event": "mains_down", "data": "mins=5"},
+    ]
+    pm.reconcile_once()
+    assert pm._last_seq == 0 and pm._seq_loaded is False
+    time.sleep(0.25)
+    assert pm.delivered == []
+
+
+def test_first_run_seed_at_seq_zero_persists_file(pm):
+    """Seeding at seq 0 must still mark the ledger seeded on disk so a later
+    restart does not treat newer events as pre-history and drop them."""
+    pm._seq_loaded = False
+    pm._last_seq = 0
+    stub_esp(pm, state={"mainsUp": True, "wanUp": True, "seq": 0}, events=[])
+    pm.reconcile_once()
+    assert pm._seq_loaded is True
+    assert pm._load_json(pm.SEQ_FILE, None) == {"seq": 0}
+
+
+def test_reconcile_skips_malformed_event_entries(pm, wait_for):
+    """Garbage entries in /events are logged/skipped; valid later events are
+    still processed and malformed seq types cannot kill the iteration."""
+    pm._last_seq = 0
+    pm._seq_loaded = True
+    pm._save_seq()
+    pm._esp_state = lambda: {"mainsUp": True, "wanUp": True, "seq": 2}
+    pm._esp_events = lambda since: [
+        "junk",
+        {"seq": "bad", "event": "mains_blip"},
+        {"event": "mains_blip", "data": "1x"},
+        {"seq": 1, "event": "mains_blip", "data": "1x"},
+        {"seq": 2, "event": "mains_down", "data": "mins=5"},
+    ]
+    pm.reconcile_once()
+    assert pm._last_seq == 2
+    assert wait_for(lambda: any("Utility Power Lost" in d[1]
+                                for d in pm.delivered)), pm.delivered
+
+
+def test_reconcile_drops_duplicate_seq_within_batch(pm):
+    pm._last_seq = 0
+    pm._seq_loaded = True
+    pm._save_seq()
+    pm._esp_state = lambda: {"mainsUp": True, "wanUp": True, "seq": 2}
+    pm._esp_events = lambda since: [
+        {"seq": 1, "event": "mains_blip", "data": "1x"},
+        {"seq": 1, "event": "mains_blip", "data": "1x"},
+        {"seq": 2, "event": "mains_blip", "data": "1x"},
+    ]
+    pm.reconcile_once()
+    assert pm._last_seq == 2
+    assert pm._counters_current()["blips"] == 2
+
+
+def test_reconcile_ignores_non_list_events_payload(pm):
+    pm._last_seq = 3
+    pm._seq_loaded = True
+    pm._save_seq()
+    pm._esp_state = lambda: {"mainsUp": True, "wanUp": True, "seq": 3}
+    pm._esp_events = lambda since: {"events": []}
+    pm.reconcile_once()
+    assert pm._last_seq == 3

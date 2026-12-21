@@ -395,6 +395,35 @@ def test_status_and_diag_tolerate_legacy_or_invalid_wan_probe_fields(pm):
         assert "WAN" in status and "WAN" in diag, (state, status, diag)
 
 
+def test_diag_and_status_tolerate_malformed_numeric_fields(pm):
+    pm._pve_probe = lambda: ("up", 3600, "1h")
+    pm._esp32_state = {
+        "mainsUp": True, "wanUp": False, "fw": "V9.1",
+        "espUptimeMs": "bad", "mainsDelayMs": None, "wanTimeoutMs": "oops",
+        "seq": "not-int", "wolAttempts": "x", "counters": "bad",
+        "mainsFailSinceMs": "bad", "wanFailSinceMs": "bad",
+        "mainsReturnSuspect": False, "wanSuspect": True,
+        "sdMains": False, "sdWAN": False, "sdManual": False,
+        "manualOverride": False,
+    }
+    diag = pm.cmd_diag()
+    assert "Diagnostics" in diag and "Ledger" in diag, diag
+    status = pm.cmd_status()
+    assert "WAN" in status and "Mains" in status, status
+
+
+def test_on_tolerates_malformed_countdown_fields(pm):
+    pm._esp32_state = {
+        "mainsUp": True, "wanUp": True,
+        "sdMains": False, "sdWAN": False, "sdManual": False,
+        "manualOverride": False,
+        "mainsFailSinceMs": "bad", "wanFailSinceMs": None,
+    }
+    pm._pve_probe = lambda: ("up", 100, "1m")
+    reply = pm.handle_command("/on", None)
+    assert "already up" in reply, reply
+
+
 def test_status_override_hides_countdown(pm):
     """manualOverride + nonzero mainsFailSinceMs shows suspension, never a timer."""
     pm._esp32_state = {"mainsUp": False, "wanUp": True, "fw": "V9.0",

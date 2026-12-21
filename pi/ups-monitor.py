@@ -1788,6 +1788,9 @@ def _reconcile_once():
     global _last_seq, _seq_loaded, _sensor_dead_since, _esp_state_ts, _sensor_blind_announced
     with _reconcile_lock:
         state = _esp_state()
+        if state is not None and not isinstance(state, dict):
+            log.warning(f"esp /state returned {type(state).__name__}, ignoring")
+            state = None
         if state is not None:
             with _lock:
                 announced = _sensor_blind_announced
@@ -1796,8 +1799,10 @@ def _reconcile_once():
                 _esp_state_ts = time.time()
                 _sensor_dead_since = None
                 _sensor_blind_announced = False
-            esp_seq = int(state.get("seq", 0))
-            if _last_seq > esp_seq:
+            esp_seq = _safe_nonneg_int(state.get("seq"))
+            if esp_seq is None:
+                log.warning("esp /state seq missing/malformed — keeping last seq")
+            elif _last_seq > esp_seq:
                 # The ESP's sequence restarted below ours (NVS wiped /
                 # reflashed). If we kept our higher mark, /events?since=N
                 # would return nothing forever and we'd be silently deaf.
@@ -1813,12 +1818,12 @@ def _reconcile_once():
             # ESP's current seq so we never replay ring buffer history as
             # fresh alerts. A valid on-disk seq (even 0) means seeded.
             if not _seq_loaded:
-                esp_seq_state = _safe_nonneg_int(state.get("seq"))
-                if esp_seq_state:
-                    _last_seq = esp_seq_state
-                    _save_seq()
-                elif esp_seq_state == 0:
-                    _seq_loaded = True
+                if esp_seq is None:
+                    log.warning("cannot seed ledger seq from malformed /state; skipping events")
+                    return
+                _last_seq = esp_seq
+                _seq_loaded = True
+                _save_seq()
         else:
             now = time.time()
             if _sensor_dead_since is None:
@@ -1831,16 +1836,32 @@ def _reconcile_once():
             return
 
         events = _esp_events(_last_seq)
-        if events is None:
+        if not isinstance(events, list):
+            if events is not None:
+                log.warning(f"esp /events returned {type(events).__name__}, ignoring")
             return
-        if events:
-            seqs = [e["seq"] for e in events]
+        valid = []
+        for e in events:
+            if not isinstance(e, dict):
+                log.warning("esp /events entry ignored (not an object)")
+                continue
+            seq = _safe_nonneg_int(e.get("seq"))
+            if seq is None:
+                log.warning("esp /events entry ignored (invalid seq)")
+                continue
+            if seq <= _last_seq:
+                continue
+            valid.append((seq, e))
+        valid.sort(key=lambda item: item[0])
+        if valid:
+            first = valid[0][0]
             expected = _last_seq + 1
-            if seqs[0] > expected:
+            if first > expected:
                 notify_event("event_log_gap", "warning",
-                             f"⚠️ <b>Event Log Gap</b>\n\nJumped from seq {_last_seq} to {seqs[0]} — {seqs[0]-expected} event(s) may be lost.")
-            for e in events:
-                seq = int(e.get("seq", _last_seq))
+                             f"⚠️ <b>Event Log Gap</b>\n\nJumped from seq {_last_seq} to {first} — {first-expected} event(s) may be lost.")
+            for seq, e in valid:
+                if seq <= _last_seq:
+                    continue  # duplicate seq within the same batch
                 try:
                     process_event(e.get("event"), seq, e)
                 except Exception:
@@ -2101,7 +2122,7 @@ def cmd_diag():
         lines.append("\n⚠️ <b>Sensor offline</b>\n\nNo live data available right now.")
     else:
         fw = s.get('fw', '?')
-        up = fmt_downtime(s.get('espUptimeMs', 0) // 1000)
+        up = fmt_downtime(_as_ms(s.get('espUptimeMs'), 0) // 1000)
         reset = _plain_reset(s.get('espResetReason', 'unknown'))
         rssi = f"{s.get('rssi')} dBm" if isinstance(s.get('rssi'), (int, float)) else "—"
         lines.append(f"🧩 <b>Sensor</b>  {fw} · {up} up · {reset}")
@@ -2138,7 +2159,9 @@ def cmd_diag():
         lines.append(f"{node_icon} <b>Node</b>    {node_word}"
                      + (f" · {prox_up}" if prox_status == "up" else ""))
         lines.append("────")
-        lines.append(f"⏱ <b>Delays</b>  mains {s.get('mainsDelayMs', 300000) // 60000}m · wan {s.get('wanTimeoutMs', 600000) // 60000}m")
+        mains_delay_ms = _as_ms(s.get('mainsDelayMs'), MAINS_DELAY_DEFAULT_MIN * 60000)
+        wan_timeout_ms = _as_ms(s.get('wanTimeoutMs'), WAN_TIMEOUT_DEFAULT_MIN * 60000)
+        lines.append(f"⏱ <b>Delays</b>  mains {mains_delay_ms // 60000}m · wan {wan_timeout_ms // 60000}m")
         flags = []
         if s.get("sdMains"): flags.append("sdMains")
         if s.get("sdWAN"): flags.append("sdWAN")
@@ -2150,12 +2173,18 @@ def cmd_diag():
             lines.append(f"🧪 <b>Test</b>    OVERRIDE={override} — simulated input, real mains invisible")
         lines.append(f"📊 <b>Today</b>   {counters.get('mains_down', 0)}× power loss · {counters.get('shutdowns', 0)}× shutdown")
         lines.append("────")
-        led = f"seq {s.get('seq', '?')}"
-        if _last_seq >= int(s.get('seq', _last_seq)):
+        seq_raw = s.get('seq', '?')
+        seq_val = _safe_nonneg_int(seq_raw)
+        led = f"seq {seq_val if seq_val is not None else seq_raw}"
+        if seq_val is not None and _last_seq >= seq_val:
             led += " · synced"
         lines.append(f"🧠 <b>Ledger</b>  {led}")
-        wol_rexmit = (s.get("counters") or {}).get("wolRexmit", 0)
-        lines.append(f"📡 <b>Wake</b>    {s.get('wolAttempts', 0)} this cycle · {wol_rexmit} re-sends")
+        counters = s.get("counters")
+        if not isinstance(counters, dict):
+            counters = {}
+        wol_rexmit = _safe_nonneg_int(counters.get("wolRexmit")) or 0
+        wol_attempts = _safe_nonneg_int(s.get("wolAttempts")) or 0
+        lines.append(f"📡 <b>Wake</b>    {wol_attempts} this cycle · {wol_rexmit} re-sends")
     return "\n".join(lines)
 
 def cmd_set_delay(cmd, mins_str):
@@ -2308,7 +2337,8 @@ def cmd_on():
                     "The wake signal goes out once power settles — the server can take"
                     " a few minutes to come up. Confirmation follows when it's"
                     " actually online.")
-        counting = (s.get("mainsFailSinceMs", 0) or 0) > 0 or (s.get("wanFailSinceMs", 0) or 0) > 0
+        counting = (_as_ms(s.get("mainsFailSinceMs"), 0) > 0
+                    or _as_ms(s.get("wanFailSinceMs"), 0) > 0)
         if counting and not s.get("manualOverride"):
             ok = _send_esp("wake")
             if not ok:
