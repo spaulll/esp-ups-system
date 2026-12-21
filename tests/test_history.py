@@ -191,3 +191,37 @@ def test_mains_restore_does_not_close_open_wan_history(pm):
     hist = pm._load_history()
     assert len(hist) == 1 and hist[0]["cause"] == "wan", hist
     assert hist[0]["end"] is None, hist
+
+
+def test_online_consume_uses_mains_timing_only_for_open_mains_entry(pm):
+    import time as _t
+    now = _t.time()
+    pm._save_history([{
+        "start": now - 300, "end": None, "cause": "wan",
+        "shutdown": False, "downtime_sec": None,
+    }])
+    pm._last_mains_down_at = now - 50
+    pm._save_outage()
+    line = pm._consume_outage_line()
+    assert "Power was out for" in line and "50s" in line, line
+    hist = pm._load_history()
+    assert len(hist) == 1 and hist[0]["cause"] == "wan", hist
+    assert hist[0]["end"] is not None, hist
+    assert 290 <= hist[0]["downtime_sec"] <= 310, hist
+
+
+def test_online_consume_fallback_does_not_apply_mains_span_to_open_manual(pm):
+    import time as _t
+    now = _t.time()
+    pm._save_history([{
+        "start": now - 30, "end": None, "cause": "manual",
+        "shutdown": True, "downtime_sec": None,
+    }])
+    pm._last_mains_downtime_sec = 500
+    pm._save_outage()
+    line = pm._consume_outage_line()
+    assert "8m 20s" in line, line
+    hist = pm._load_history()
+    assert len(hist) == 1 and hist[0]["cause"] == "manual", hist
+    assert hist[0]["end"] is not None, hist
+    assert 25 <= hist[0]["downtime_sec"] <= 35, hist

@@ -868,14 +868,18 @@ def _consume_outage_line():
         _last_mains_downtime_sec = None
     _save_outage()
     # The online confirmation means the outage is over — close the history
-    # entry with the same total the message shows.
+    # entry with the same total the message shows. The mains timing is only
+    # applied to an open mains entry; any other open cause is still closed
+    # (it must not stay "ongoing" forever) using its own start time.
     if start is not None:
         secs = int(time.time() - start)
         if secs >= 5:
-            _history_close(secs)
+            _history_close(secs, cause="mains")
+            _history_close()
             return f"\n⏱ Power was out for {fmt_downtime(secs)} in total."
     if fallback:
-        _history_close(fallback)
+        _history_close(fallback, cause="mains")
+        _history_close()
         return f"\n⏱ Power was out for {fmt_downtime(fallback)} in total."
     # No mains memory: still close any open entry (WAN/manual) so it never
     # shows "ongoing" forever. No duration line is emitted.
