@@ -9,7 +9,7 @@ gates, and locked architecture decisions (Appendix A/B). Read it before any work
 - Branches: `main` (default — all v2 work happens here) and `legacy` (frozen
   sanitized v1 snapshot: `main.cpp`, `ups-monitor.py`, `README.md` = v1 system doc).
 - v1 code is inspiration only. v2 code lives in `firmware/`, `pi/`, `deploy/`,
-  `hardware/`, `tests/`; `TODO.md` tracks hardening work and verification.
+  `hardware/`, `tests/`.
 - History restart was deliberate: the old repo was deleted because v1 committed
   real secrets. Run `scripts/sanitize.py` before EVERY commit — placeholders
   only, never real credentials.

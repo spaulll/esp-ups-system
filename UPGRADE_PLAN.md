@@ -319,7 +319,7 @@ OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 - [x] No cred-embedded artifacts (injected sources, `firmware.bin`) stored locally — private `/dev/shm` copies die with the script
 - [x] Rotate any token that ever appeared in a commit, log, or chat export
 - [x] OTA pre-flight (`scripts/ota_preflight.py`): rejects malformed `/state` JSON; blocks `sdMains`/`sdWAN`/`sdManual`, nonzero `mainsFailSinceMs`/`wanFailSinceMs`, `wanSuspect`, `mainsReturnSuspect`, nonzero `wakePhase`/`sdPhase`, and `gpioTestOverride != -1`; legacy firmware missing v2 fields prints a clear limited-preflight warning
-- [x] Hardening changes were **not** pushed, deployed, or OTA'd during `TODO.md`; explicit approval is required before live rollout
+- [x] Hardening changes were **not** deployed or OTA'd during hardening; explicit approval is required before live rollout
 
 ---
 

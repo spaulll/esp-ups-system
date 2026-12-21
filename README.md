@@ -8,8 +8,7 @@ used only for actuation (shutdown webhook, WOL) and reporting (Telegram/ntfy).
 
 **Read [`UPGRADE_PLAN.md`](UPGRADE_PLAN.md) first** — it is the single source
 of truth for scope, phased TODOs, acceptance gates, locked timings (Appendix B),
-event taxonomy (Appendix A), and deployment automation. Hardening work and its
-verification record live in [`TODO.md`](TODO.md).
+event taxonomy (Appendix A), and deployment automation.
 
 ## Architecture
 
@@ -42,8 +41,8 @@ Wall mains ──→ 5V USB adapter ──→ PC817 optocoupler ──→ ESP32 
 | Firmware v2 (GPIO D13, V9 stability rules, event ledger, WOL/shutdown) | ✅ Implemented — RAM PlatformIO build clean |
 | Pi control plane (reconciler, Telegram/ntfy, PVE verification) | ✅ Implemented — 368 pytest green |
 | Optocoupler hardware bring-up | ✅ Wired, verified — 20/20 matrix passed |
-| Production hardening (`TODO.md` Phases 0–3) | ✅ Implemented and committed |
-| Documentation + automated verification (`TODO.md` Phase 4) | ✅ Docs synced, automated checks green |
+| Production hardening (Phases 0–3) | ✅ Implemented and committed |
+| Documentation + automated verification (Phase 4) | ✅ Docs synced, automated checks green |
 | Manual bench checklist / live rollout | ⏸ Operator-gated — no live deploy or OTA performed |
 
 ## Repository layout
