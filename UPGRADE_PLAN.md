@@ -7,9 +7,9 @@
 | Mains detection | TCP connect to extender :80 | **Optocoupler on GPIO — no network in the path** |
 | Fake powercuts | Constant (2% probe failures) | Impossible by design (electrical signal) |
 | Mains → shutdown | 5 min (TG-adjustable) | Same — 5 min default, TG-adjustable 1–720 |
-| Mains restore → wake | WOL + Pi-side verify | **30s settle → WOL → poll Proxmox → re-WOL if not up (max 5 re-sends)** |
+| Mains restore → wake | WOL + Pi-side verify | **30s settle → WOL → poll Proxmox → re-WOL if not up (initial + max 5 re-sends); 60s real-return proof, adaptive 3-min re-shutdown window, strict 5-min flutter guard** |
 | WAN detection | TCP :53 to 8.8.8.8/1.1.1.1 | Same (network is inherently the signal here) |
-| WAN → shutdown | 10 min | Same; WAN restore → WOL |
+| WAN → shutdown | 10 min | Same default; 60s suspect → Pi double-check/confirm handshake (ESP auto-confirms after 60s Pi silence) |
 | Notifications | Fire-and-forget webhooks | Event ledger (seq) + Pi reconciler → nothing lost, no duplicates |
 | Pi role | Shadow state machine | Thin: reconcile, notify (TG→ntfy), commands |
 
@@ -60,20 +60,19 @@ ups-system/
 ```
                     ┌────────────── NORMAL (node up) ──────────────┐
                     │                                              │
-   GPIO low ≥3s     │                                              │   WAN fail ≥10min
-   (debounced)      ▼                                              ▼
-          ┌ MAINS COUNTDOWN ──5min──> SHUTDOWN(node, "mains")   SHUTDOWN(node,"wan")
-          │      │ ▲                    │                              │
-          │ GPIO │ └ cancel + notify    │ flags: sdMains=1 (persist)   │ flags: sdWAN=1
-          │ high │                      ▼                              ▼
-          └──────┘             ┌──────── NODE DOWN (waiting) ────────┘
-                                       │
-       mains restore (GPIO high ≥3s)   │   WAN restore (wanUp ≥30s)
-       AND sdMains (or manual-off-     │   AND sdWAN
-       while-mains-down)               │
-                    └────> wait 30s ──> WOL ──> liveness: ICMP ping + TCP :8006
-                                               │ every 15s; still down after 120s
-                                               │ → WOL again (initial + max 5 re-sends)
+   GPIO low ≥3s     │                                              │  WAN fail 60s → wan_suspect
+   (active-LOW)     ▼                                              ▼  Pi confirm / ESP auto-confirm (60s)
+          ┌ MAINS COUNTDOWN ──5min──> SHUTDOWN(node, "mains")   WAN COUNTDOWN ──10min──> SHUTDOWN(node,"wan")
+          │      │ ▲ counted        │ flags: sdMains=1 (persist)   │ flags: sdWAN=1
+          │ 60s  │ │ return proof   ▼                              ▼
+          │ proof│ │ pauses timer  ┌──────── NODE DOWN (waiting) ────────┘
+          └──────┘ └ cancel+notify │
+       mains restore (stable high,  │   WAN restore (fresh valid up ≥30s)
+       then 60s proof) AND sdMains  │   AND sdWAN
+       (or manual-off-while-down)   │
+                    └────> wait 30s ──> WOL ──> liveness: ICMP + TCP :8006
+                                (strict 5min / abort if flapping) every 15s; still down 120s
+                                               → re-WOL (initial + max 5 re-sends)
                                                ▼
                                     clear flags, notify "online confirmed"
 ```
@@ -82,15 +81,21 @@ ups-system/
 
 | Situation | Behavior |
 |---|---|
-| Mains AND WAN down | Shutdown fires on whichever timer expires first; both flags set |
-| Both flags set | Wake only when **both** causes have cleared (mains GPIO high + WAN up) |
+| Mains AND WAN down | Shutdown fires on whichever timer expires first; both flags set. A mains shutdown sets `sdWAN` only when WAN is confirmed down, never from stale cache. |
+| Both flags set | Wake only when both causes cleared: mains GPIO stable high ≥3s + WAN fresh valid up held ≥30s; `sdManual` without `manualOffWhileMainsDown` requires `/on`. |
+| Mains return during countdown | Timer pauses and proves return for 60s; continuous high cancels with `mains_restored`; falling again before proof resumes the countdown. |
+| WAN fail / recovery race | 60s continuous fail → `wan_suspect`; Pi probes IP + web and sends `wan_confirm` only if both fail; countdown starts only on ESP latch (`wan_down`), or auto-confirm (`src=auto`) after 60s Pi silence. Recovery before confirm emits `wan_cleared` — no alert/history/latch. |
+| WAN restore | Fresh valid up held 30s for restore/wake; Pi drops sub-60s `wan_restored` silently (no alert/history). |
+| WiFi down during countdown | Mains countdown runs independently; confirmed WAN elapsed time continues, but no WAN decision until a fresh post-reconnect probe. Mains shutdown with WiFi down does not latch `sdWAN` from stale cache. |
 | `/off` (manual) while mains down | `manualOffWhileMainsDown=1` → auto-restore allowed on mains return |
 | `/off` (manual) normally | `sdManual=1` → never auto-restores; `/on` required |
-| `/on` while mains countdown running | `manualOverride=1` → suppresses this mains auto-shutdown until restore |
-| GPIO low but WAN up (blip <3s) | Counted as `blip`, logged, no countdown |
-| WiFi down during countdown | Countdown keeps running; shutdown webhook queued and retried on reconnect |
+| `/on` while countdown running | `manualOverride=1` → suspends auto-shutdown until both mains and WAN are up again |
+| `/on` while shutdown flags set | Cancels flags and starts wake (`manual_on`); if a wake is settling/polling, reports already waking |
+| GPIO low <3s (blip) | Batched as `mains_blip` data `Nx`, Pi adds N to daily counter; no countdown |
+| Power flapping during wake wait | >2 mains flips → strict mode (5 min continuous mains, 30 min flap memory); mains down >10s during strict wait aborts with `wake_aborted` and no WOL; `power_unstable` once after 1h stuck waiting |
+| ESP32 reboot with flags/countdown | NVS restores flags/delays/seq/countdown remainders; boot with flags waits for liveness: node up adopts reality + clears flags (`online_confirmed`), node down holds flags with no background webhook retries |
 | WiFi down while node healthy | `/state` unavailable; Pi marks sensor blind (no fake alerts — GPIO isn't polled over network) |
-| Proxmox already off at shutdown time | Webhook fails → retry ×6 → flag stays set, wake logic still armed |
+| Proxmox already off at shutdown time | Webhook fails → retry ×6 → `webhook_gave_up`, flag stays set, wake logic still armed; `/off` again emits `shutdown_retry` and restarts offline verification |
 
 ---
 
@@ -115,28 +120,30 @@ ups-system/
 > **Status:** code complete, compiles clean (`pio run -d firmware`). Bench drill below still outstanding — that's a hands-on jumper-wire run, not code.
 
 ### 1.1 Inputs
-- [x] GPIO input on **GPIO 13 (D13)** (changed from D27 — chosen because 13 is not a boot-strap pin, so optocoupler state at reset can't affect boot mode), `INPUT_PULLUP`, optocoupler pulls LOW when mains present, with 500ms hardware-ish debounce + **3s stability rule**: 3s low = mains down, 3s high = mains up
-- [x] WAN check: TCP `8.8.8.8:53` / `1.1.1.1:53` (2s budget, any success = up), every 15s
+- [x] GPIO input on **GPIO 13 (D13)** (changed from D27 — chosen because 13 is not a boot-strap pin, so optocoupler state at reset can't affect boot mode), `INPUT_PULLUP`, optocoupler pulls LOW when mains present, sampled every 50ms with a **3s stability rule**: 3s stable low = mains down, 3s stable high = mains up; lows shorter than 3s are batched blips
+- [x] WAN check: TCP `8.8.8.8:53` / `1.1.1.1:53` (2s budget per target, any success = up), every 15s; a fresh probe is forced after WiFi reconnect, and WiFi loss makes WAN state invalid/unknown until then
 - [x] No reference to 192.168.0.2 anywhere — the extender is dead to us
 
 ### 1.2 Timers & policy (all persisted in NVS, all TG-adjustable)
-- [x] `mainsDelayMs` — default 300000 (5 min); `/mainsdelay <1–720>` from TG; persisted
-- [x] `wanTimeoutMs` — default 600000 (10 min); TG-adjustable for symmetry
-- [x] Restore sequence constants: `SETTLE_MS = 30000`, `PROX_POLL_SEC = 15`, `RE_WOL_AFTER = 120s`, `MAX_WOL = 5` (re-sends after the initial burst)
+- [x] `mainsDelayMs` — default 300000 (5 min); `/mainsdelay <1–720>` from TG (`reset` = default; no-arg shows usage/current); persisted
+- [x] `wanTimeoutMs` — default 600000 (10 min); `/wantimeout <5–120>` (`reset` = default); persisted
+- [x] Restore/wake constants: `SETTLE_MS = 30000`, `PROX_POLL_MS = 15000`, `RE_WOL_AFTER_MS = 120000`, `MAX_WOL = 5` (re-sends after the initial burst; 6 bursts total), `WAN_SUSTAIN_MS = 30000`, `WAN_SUSPECT_MS = 60000`, `WAN_PI_WAIT_MS = 60000`
+- [x] V9 stability rules: `MAINS_REAL_RETURN_MS = 60000` (return proof pauses/resumes the countdown); adaptive post-wake delay `ADAPTIVE_SHORT_DELAY_MS = 180000` within `ADAPTIVE_WINDOW_MS = 3600000` of a completed wake; wake flutter guard `WK_BLIP_LIMIT = 2` → strict `WK_STABILIZE_MS = 300000` with `WK_FLAP_MEMORY_MS = 1800000`, abort after `WK_ABORT_DOWN_MS = 10000` down while waiting in strict mode, `power_unstable` once after `WK_UNSTABLE_ALERT_MS = 3600000`
+- [x] WAN double-check handshake: 60s continuous fail → `wan_suspect` (Pi probes IP + web); countdown starts only on `wan_confirm`/ESP latch, with ESP auto-confirm (`src=auto`) after 60s Pi silence; recovery race emits `wan_cleared`; NVS restores remaining mains/WAN countdown across reboot (patched every ~60s while live)
 
 ### 1.3 Actuation
-- [x] Shutdown: `GET http://192.168.0.50:9999/shutdown` (agent on the node) — on failure retry every 10s ×6; every attempt logged to ledger (`shutdown_webhook_ok/failed`)
-- [x] Wake: `SETTLE_MS` (30s; strict flutter guard up to 5 min) → WOL broadcast ×3 packets 1s apart → liveness check every 15s (**ICMP ping, then TCP :8006 — both must pass**) → still down after 120s → re-WOL (initial burst + up to 5 re-sends) → `wol_rexmitted` events; give-up emits `wake_failed` (critical)
-- [x] Flags: `sdMains`, `sdWAN`, `sdManual`, `manualOffWhileMainsDown`, `manualOverride` — NVS-persisted, semantics per edge-case table (incl. "both flags set" when both causes down at fire time)
+- [x] Shutdown: `GET http://192.168.0.50:9999/shutdown` (agent on the node) — on failure retry every 10s ×6; every attempt logged to ledger (`shutdown_webhook_ok/failed` with `attempt=N`), exhaustion emits `webhook_gave_up`; `/off` retry while flags set emits `shutdown_retry`; boot with flags waits for liveness (node up adopts and clears flags, node down holds flags without background webhook retries)
+- [x] Wake: `SETTLE_MS` 30s (classic) → WOL broadcast ×3 packets 1s apart → liveness check every 15s (**ICMP ping + TCP :8006 — both must pass**) → still down after 120s → re-WOL up to 5 re-sends (6 bursts total; final burst gets a full 120s grace) → `wol_rexmitted` events; give-up emits `wake_failed` (critical). Strict flutter mode requires 5 min continuous mains; mains down >10s while waiting aborts with `wake_aborted` (no WOL); `wake_sequence_start` means preparing, `wol_dispatched` is emitted only when the initial burst is actually sent
+- [x] Flags: `sdMains`, `sdWAN`, `sdManual`, `manualOffWhileMainsDown`, `manualOverride` — NVS-persisted, semantics per edge-case table (incl. "both flags set" when both causes down at fire time; `manualOverride` clears only once both mains and WAN are up)
 
 ### 1.4 Interfaces (keep from v1, they were sound)
-- [x] `GET /state` — flags, timers, `mainsRaw`, `wanUp`, `espUptimeMs`, `espResetReason`, heap, rssi (cached, fixed -1 bug), counters, `fw`
+- [x] `GET /state` — flags, timers, `mainsRaw`, `mainsUp`, `wanUp`, `wanProbeValid`/`wanProbeAtMs`, `wanDownNotified`, `wanSuspect`, `mainsReturnSuspect`, `mainsDelayEffectiveMs`, `espUptimeMs`, `espResetReason`, heap, rssi (cached, fixed -1 bug), counters, `fw`, `wakePhase`, `sdPhase`, `gpioTestOverride`
 - [x] `GET /events?since=N` — RAM ring buffer (32) of `{seq, event, uptimeMs, data}`; NVS-persisted monotonic `seq`
-- [x] `POST /command` — `wake`, `shutdown`, `mainsdelay`, `wantimeout`, `set_gpio_test` (simulate mains low/high for bench drills) — all deferred out of server context
+- [x] `POST /command` — `wake`, `shutdown`, `mainsdelay`, `wantimeout`, `set_gpio_test` (simulate mains low/high for bench drills), `wan_confirm`, `wan_clear` — all deferred out of server context
 - [x] `notifyPi()` webhook = fast-path nudge only (fire-and-forget OK; ledger is authority), carries `&seq=` + shared token
 - [x] WiFi: non-blocking reconnect (BSSID-locked), task watchdogs on network tasks, `WiFi.setSleep(false)`
 
-**Phase 1 acceptance (bench):** jumper-wire drill — pull GPIO low 5+ min → shutdown webhook hits test receiver; restore → 30s → WOL packets seen (Wireshark/tcpdump) → re-WOL fires if :8006 unreachable; `/events` replays cleanly to a mock Pi; ESP32 reboot mid-countdown resumes correctly from NVS.
+**Phase 1 acceptance (bench):** jumper-wire drill — pull GPIO low 5+ min → shutdown webhook hits test receiver; restore → 60s real-return proof → 30s settle → WOL packets seen (Wireshark/tcpdump) → re-WOL fires if :8006 unreachable; `/events` replays cleanly to a mock Pi; ESP32 reboot mid-countdown resumes correctly from NVS.
 - [x] **Remaining (user):** add `NOTIFY_TOKEN=__NOTIFY_TOKEN__ (long random) + `PI_NOTIFY_URL=` to `.env` (new keys this phase); then the hands-on bench drill above via `deploy/ota-esp32.sh`.
 
 ---
@@ -145,14 +152,16 @@ ups-system/
 
 > Thin by design: **no state mutation from webhooks ever**. The ESP32 is the single source of truth; the Pi reconciles, notifies, and commands.
 
-- [x] Reconciler: poll `/state` + `/events?since=<last_seq>` every 15s; process unseen events exactly once (seq gaps → `event_log_gap` alert); counters (`mains_down`, `shutdowns`, `blips`) bump here only
+- [x] Reconciler: poll `/state` + `/events?since=<last_seq>` every 15s; process unseen events exactly once (seq gaps → `event_log_gap` alert); counters (`mains_down`, `shutdowns`, `blips`) bump here only (blip batches `"Nx"` add N)
 - [x] Webhook receiver `:9997`: token-auth (`/notify?event=..&seq=..&token=..`), 403 otherwise, idempotent on duplicate seq, triggers an immediate reconcile pass (latency nudge, not authority)
-- [x] Telegram: long-poll with **persisted offset** (`/var/lib/ups-monitor/tg-offset.json`) — no command replay after restarts; commands: `/status`, `/diag`, `/on`, `/off`, `/mainsdelay [1-720|reset]`, `/wantimeout [5-120]`, unknown → friendly command list (never silence)
-- [x] Notification engine: single outbound worker + queue; `critical` (outage confirmed, shutdown, wake, wake_failed) → immediate + ntfy `urgent`; `info` (blips, reconciles) → 90s coalescing window → one summary message; TG fail → ntfy fallback (dual endpoint, `[TG FAILED]` tag); failed deliveries → missed-notifications ledger
-- [x] `/status` data: mains (GPIO), WAN, Proxmox online + uptime via **PVE API** (TCP-reachability alone never counts as "confirmed" for verification messages), live countdowns, daily counters, sensor-blind banner
-- [x] Proxmox shutdown verification: confirm offline via API uptime reset or agent ack — never "node accepted TCP" (v1's false-confirmation bug)
+- [x] Telegram: long-poll with **persisted offset** (`/var/lib/ups-monitor/tg-offset.json`) — no command replay after restarts; optional `TG_OWNER_ID` gate; commands: `/status`, `/diag`, `/on`, `/off`, `/mainsdelay [1-720|reset]`, `/wantimeout [5-120|reset]`, `/missed`, `/history`; no-arg delay commands return usage + current without calling ESP; unknown → friendly command list (never silence)
+- [x] Notification engine: single outbound worker + queue; `critical`/`warning` → immediate + ntfy `urgent` for critical; `info` (blips, reconciles, delay sets, intermediate shutdown retries) → 90s coalescing window → one summary message; TG fail → ntfy fallback (dual endpoint, `[TG FAILED]` tag); failed deliveries → missed-notifications ledger. WAN handshake events (`wan_suspect`, `wan_cleared`) are log-only; `wan_down` alerts only after ESP confirmation; sub-60s `wan_restored` restores are dropped silently; `shutdown_webhook_ok`/`online_confirmed` are not notified directly (PVE verification is the single online/offline voice)
+- [x] `/status` data: mains (GPIO), WAN, Proxmox online + uptime via **PVE API** (TCP-reachability alone never counts as "confirmed" for verification messages), live mains **and WAN** countdowns, daily counters, sensor-offline/stale banners; stale sensor freezes last-known countdown/status instead of extrapolating; repeated `/status` edits the existing live message; live message ids persist across restarts
+- [x] Delay confirmations: pending "waiting…" messages edit live on confirmation, older request marked superseded, persisted to `pending-confirmations.json`, expired after 90s; edit failure falls back to fresh send then info summary; all state-file loaders shape-safe on corrupt/missing JSON (corrupt seq cannot replay ring)
+- [x] `/diag`: status-dependent UP/DOWN icons, stale-sensor warning, last mains change age (persisted wall-clock), flags, ledger, delays, wake attempt stats, live PVE probe; no-sensor `/status` returns immediately without PVE timeout. `/history` includes date on multi-day end timestamps
+- [x] Proxmox shutdown verification: tri-state probe — only refused/timeout/no-route errnos count as `down` (two consecutive probes → Confirmed Offline); SSL/protocol/HTTP/reset errors are `unknown` — never "node accepted TCP" (v1's false-confirmation bug); offline verification also runs for `shutdown_retry`
 - [x] Pi code carries creds **embedded at deploy time**: `deploy-pi.sh` injects `.env` values into the RAM copy before scp — the Pi itself has **no** `.env`, no `EnvironmentFile`; the pushed `ups-monitor.py` is self-contained
-- [x] systemd: `WatchdogSec=90` + sd_notify heartbeat, `Restart=always`, logrotate (weekly ×8)
+- [x] systemd/logging: `WatchdogSec=90` + sd_notify heartbeat, `Restart=always`, `StateDirectory=ups-monitor`, `StateDirectoryMode=0700`, `ReadWritePaths=/var/log`; log file created/tightened `0600` in `_setup_logging()`; logrotate weekly ×8 with `create 0600 root root` + `copytruncate`
 
 **Phase 2 acceptance:** queue `/off` → `systemctl restart ups-monitor` mid-flight → command executes exactly once; flap the webhook endpoint with 3 duplicate seqs → counter +1 total; block DNS to Telegram during a drill → ntfy delivers with `[TG FAILED]`, ledger records it.
 
@@ -176,7 +185,7 @@ ups-system/
 ## Phase 4 — UX Polish + Observability
 
 - [x] Message taxonomy (Appendix A) enforced from a single severity table — TG formatting and ntfy priority derived from it (`EVENT_TAXONOMY` in `pi/ups-monitor.py`, verified by pytest)
-- [x] pytest in `tests/`: event classification, coalescer, reconciler seq logic, command parsing (no hardware needed, runs in builder LXC / CI) — 78 tests green
+- [x] pytest in `tests/`: event classification, coalescer, reconciler seq logic, command parsing, hardening regression coverage (no hardware needed, runs in builder LXC / CI) — 343 tests green
 - [x] Daily counters survive Pi restarts (already file-backed) and date-rollover correctly (`_load_counters`/`_bump_counter` reset-on-rollover, pytest-covered)
 - [x] `/diag` v2: GPIO last-change age (`mainsStableSinceMs` → "last change Xm") + WOL attempt stats (`wolAttempts` this cycle, `wolRexmit` counter) — live in `cmd_diag`, pytest-covered
 
@@ -208,59 +217,62 @@ ups-system/
 ## 7. Deployment Automation
 
 > **Secret flow (non-negotiable):** real creds live ONLY in `.env` on this dev machine (chmod 600, git-ignored, template: `.env.example`).
-> Repo sources carry `__PLACEHOLDER__` tokens only — `scripts/sanitize.py` enforces this (run before every commit).
-> Deploy scripts load `.env`, inject values via `scripts/inject.py` into copies inside `/dev/shm` (RAM), and push **creds embedded in the code itself** to both targets.
-> The Pi has **no** `.env` — its `ups-monitor.py` arrives self-contained. Firmware gets creds at compile time.
+> Repo sources carry `__PLACEHOLDER__` tokens only — `scripts/sanitize.py` enforces this (run before every commit and before any push).
+> Deploy scripts parse `.env` with `scripts/load_env.py` (never shell-source it); values are plain non-exported shell variables and are exported only inside the short-lived `inject.py` subshell. Injected copies live inside `/dev/shm` (RAM) with private permissions and are deleted on exit.
+> Creds are embedded in the pushed code itself: the Pi has **no** `.env` and no `EnvironmentFile`; firmware gets creds at compile time.
 > Cred-embedded code and firmware binaries are NEVER written to persistent disk on this machine; `/dev/shm` copies die with the script.
 
 ### 7.0 One-time setup
 
 - [x] `cp .env.example .env && chmod 600 .env` — real values filled (incl. `PI_PASS`)
-- [x] `sudo apt install sshpass` on this machine (deploy auth: `sshpass -p "$PI_PASS"`)
-- [x] `python3 scripts/sanitize.py` — must report **clean** before any commit
+- [x] `sudo apt install sshpass` on this machine (deploy auth uses `sshpass -e` with `SSHPASS` in the environment — password never in argv)
+- [x] `python3 scripts/sanitize.py` — must report **clean** before any commit and before any push
 
 ### 7.1 `deploy/deploy-pi.sh` — env-inject, push, install, verify
 
+Key behavior (the script itself is the source of truth):
+
 ```bash
 #!/usr/bin/env bash
-# Usage: ./deploy/deploy-pi.sh        (from repo root; requires .env with PI_PASS)
+# Usage: ./deploy/deploy-pi.sh [--dry-run]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f .env ] || { echo ".env missing — cp .env.example .env"; exit 1; }
-set -a; . ./.env; set +a
+ENV_ASSIGNMENTS=$(python3 scripts/load_env.py .env) || exit 1
+eval "$ENV_ASSIGNMENTS"                 # plain vars, not exported
 PI="${PI_SSH:?set PI_SSH in .env}"
 PASS="${PI_PASS:?set PI_PASS in .env}"
-command -v sshpass >/dev/null || { echo "sshpass not installed"; exit 1; }
-SSH() { sshpass -p "$PASS" ssh "$@"; }
-SCP() { sshpass -p "$PASS" scp "$@"; }
-STAMP=$(date +%Y%m%d-%H%M%S)
-TMP=$(mktemp -d /dev/shm/ups-pi-XXXXX); trap 'rm -rf "$TMP"' EXIT
 
-echo "==> 1. Inject env -> self-contained RAM copy (creds embedded, never on disk here)"
-python3 scripts/inject.py pi/ups-monitor.py > "$TMP/ups-monitor.py"
+# Gates: sanitize, no __STUB__, clean tree (unless --dry-run), git tag pi-<date>
+SSH() { SSHPASS="$PASS" sshpass -e ssh "$@"; }
+SCP() { SSHPASS="$PASS" sshpass -e scp "$@"; }
+SUDO() { printf '%s\n' "$PASS" | SSH "$PI" "sudo -S -p '' bash -c $(printf '%q' "$*")"; }
 
-echo "==> 2. Remote backup"
-SSH "$PI" "sudo mkdir -p /var/backups/ups-monitor/$STAMP && \
-  sudo cp /usr/local/bin/ups-monitor.py /etc/systemd/system/ups-monitor.service \
-          /var/backups/ups-monitor/$STAMP/ 2>/dev/null || true"
+TMP=$(mktemp -d /dev/shm/ups-pi-XXXXX)  # EXIT trap removes TMP + remote dir
+(umask 077; set -a; eval "$ENV_ASSIGNMENTS"; \
+    python3 scripts/inject.py pi/ups-monitor.py > "$TMP/ups-monitor.py")
+unset ENV_ASSIGNMENTS
+if [ "$DRY" -eq 1 ]; then echo "dry-run OK"; exit 0; fi
 
-echo "==> 3. Push code (self-contained) + service + logrotate"
-SCP "$TMP/ups-monitor.py"     "$PI:/tmp/"
-SCP pi/ups-monitor.service    "$PI:/tmp/"
-SCP pi/logrotate-ups-monitor  "$PI:/tmp/"
-
-echo "==> 4. Install + restart + verify"
-SSH "$PI" "sudo mv /tmp/ups-monitor.py /usr/local/bin/ups-monitor.py && \
-  sudo chmod 755 /usr/local/bin/ups-monitor.py && \
-  sudo mv /tmp/ups-monitor.service /etc/systemd/system/ups-monitor.service && \
-  sudo mv /tmp/logrotate-ups-monitor /etc/logrotate.d/ups-monitor && \
-  sudo systemctl daemon-reload && sudo systemctl restart ups-monitor && sleep 5 && \
-  systemctl is-active ups-monitor && sudo journalctl -u ups-monitor -n 10 --no-pager"
-
-echo "Deploy OK — /status from Telegram is the human check."
+RMTMP=$(SSH "$PI" 'umask 077 && mktemp -d /tmp/ups-pi-deploy.XXXXXX')
+# Validate RMTMP matches /tmp/ups-pi-deploy.[A-Za-z0-9]+ before use.
+# Back up existing monitor/service to /var/backups/ups-monitor/$STAMP:
+#   dir -o root -g root -m 700, files install -o root -g root -m 600.
+# Push injected code + unit + logrotate to "$RMTMP/" with scp.
+SUDO "install -d -o root -g root -m 700 /var/lib/ups-monitor && \
+  install -o root -g root -m 700 $RMTMP/ups-monitor.py /usr/local/bin/ups-monitor.py && \
+  install -o root -g root -m 644 $RMTMP/ups-monitor.service /etc/systemd/system/ups-monitor.service && \
+  install -o root -g root -m 644 $RMTMP/logrotate-ups-monitor /etc/logrotate.d/ups-monitor && \
+  systemctl daemon-reload && systemctl restart ups-monitor && sleep 5 && \
+  systemctl is-active ups-monitor && journalctl -u ups-monitor -n 10 --no-pager"
 ```
 
-Rollback: `sshpass -p "$PI_PASS" ssh $PI "sudo cp /var/backups/ups-monitor/<STAMP>/* <original paths>; sudo systemctl restart ups-monitor"`.
+Permissions/state notes:
+- Remote temp dir is private (`umask 077` + `mktemp -d`), validated, and removed by the EXIT trap even on failure.
+- Injected monitor is root:root `0700`; backup dir is `0700` with `0600` files; service/logrotate files are `0644`.
+- `/var/lib/ups-monitor` is pre-created root:root `0700`; the unit also uses `StateDirectory=ups-monitor` + `StateDirectoryMode=0700` for fresh hosts, and `ReadWritePaths=/var/log`.
+- `SUDO` passes the password on stdin and uses `printf %q` quoting; no password in argv.
+- Rollback: restore the timestamped backup from `/var/backups/ups-monitor/<STAMP>` with `install` (root-only modes) and restart `ups-monitor`.
 
 ### 7.2 `deploy/ota-esp32.sh` — env-inject, build in RAM, OTA, verify
 
@@ -270,43 +282,37 @@ Rollback: `sshpass -p "$PI_PASS" ssh $PI "sudo cp /var/backups/ups-monitor/<STAM
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f .env ] || { echo ".env missing — cp .env.example .env"; exit 1; }
-set -a; . ./.env; set +a
+ENV_ASSIGNMENTS=$(python3 scripts/load_env.py .env) || exit 1
+eval "$ENV_ASSIGNMENTS"
 ESP="${ESP32_IP:?set ESP32_IP in .env}"
+OTA_PASS="${OTA_PASSWORD:?set OTA_PASSWORD in .env}"
 FW=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' firmware/src/main.cpp)
+
+# Gates: sanitize, no __STUB__, clean tree, git tag esp-<date>, pio present
 TMP=$(mktemp -d /dev/shm/ups-fw-XXXXX); trap 'rm -rf "$TMP"' EXIT
-
-echo "==> 1. Copy project to RAM + inject env"
 cp -r firmware "$TMP/firmware"
-python3 scripts/inject.py "$TMP/firmware/src/main.cpp" --inplace
+(umask 077; set -a; eval "$ENV_ASSIGNMENTS"; \
+    python3 scripts/inject.py "$TMP/firmware/src/main.cpp" --inplace)
+chmod 600 "$TMP/firmware/src/main.cpp"
+unset ENV_ASSIGNMENTS
 
-echo "==> 2. Build V$FW"
 pio run -d "$TMP/firmware"
-
-echo "==> 3. Pre-flight: reachable + idle (never OTA mid-incident)"
-curl -sf -m 5 "http://$ESP/state" | python3 -c '
-import sys,json; d=json.load(sys.stdin)
-assert not (d["sdMains"] or d["sdWAN"] or d["sdManual"]), "shutdown flag set!"
-assert d["mainsFailSinceMs"] == 0, "countdown running!"
-print("pre-flight OK")'
-
-echo "==> 4. OTA push"
+curl -sf -m 5 "http://$ESP/state" -o "$TMP/state.json"
+python3 scripts/ota_preflight.py "$TMP/state.json"   # fails closed on bad JSON
 pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
-# fallback: espota.py -i "$ESP" -p 3232 --auth "$OTA_PASSWORD" -f "$TMP/firmware/.pio/build/esp32/firmware.bin"
-
-echo "==> 5. Verify"
-sleep 12
-GOT=$(curl -sf -m 8 "http://$ESP/state" | python3 -c 'import sys,json;print(json.load(sys.stdin)["fw"])')
-[ "$GOT" = "$FW" ] && echo "OTA verified ✔" || { echo "MISMATCH (got $GOT)"; exit 1; }
+# Verify after reboot: GET /state fw matches FW_VERSION.
 # NB: firmware.bin embeds WiFi/OTA creds — never archive it locally.
 # Rollback = git checkout <old tag> + re-run this script.
 ```
 
 ### 7.3 Rollout discipline
-- [x] `python3 scripts/sanitize.py` clean before **every** commit — placeholders only in git
+- [x] `python3 scripts/sanitize.py` clean before **every** commit and before any push — placeholders only in git
 - [x] Git tag before every deploy; Pi → human `/status` check after; ESP32 → only in §7.2 pre-flight-clean state
 - [x] First firmware deploy uses a **drill GPIO** (`set_gpio_test`) so the full state machine is exercised on the bench before the optocoupler is even wired
-- [x] No cred-embedded artifacts (injected sources, `firmware.bin`) stored locally — `/dev/shm` copies die with the script
+- [x] No cred-embedded artifacts (injected sources, `firmware.bin`) stored locally — private `/dev/shm` copies die with the script
 - [x] Rotate any token that ever appeared in a commit, log, or chat export
+- [x] OTA pre-flight (`scripts/ota_preflight.py`): rejects malformed `/state` JSON; blocks `sdMains`/`sdWAN`/`sdManual`, nonzero `mainsFailSinceMs`/`wanFailSinceMs`, `wanSuspect`, `mainsReturnSuspect`, nonzero `wakePhase`/`sdPhase`, and `gpioTestOverride != -1`; legacy firmware missing v2 fields prints a clear limited-preflight warning
+- [x] Hardening changes were **not** pushed, deployed, or OTA'd during `TODO.md`; explicit approval is required before live rollout
 
 ---
 
@@ -314,31 +320,56 @@ GOT=$(curl -sf -m 8 "http://$ESP/state" | python3 -c 'import sys,json;print(json
 
 | Event | Class | Trigger |
 |---|---|---|
-| `mains_blip` | info | GPIO low <3s, recovered (no countdown) |
-| `mains_down` | critical | GPIO low ≥3s → countdown started (mins from `mainsDelayMs`) |
-| `mains_restored` | critical | countdown cancelled / post-shutdown restore armed |
-| `wan_restored` | critical | internet back after outage, with downtime (fw V7.3+) |
-| `shutdown_mains_start` / `shutdown_wan_start` | critical | timer expired → webhook to node |
-| `shutdown_manual_start` / `shutdown_retry` | critical / warning | manual `/off` commanded / retry re-arm when flags already say down |
+| `mains_blip` | info | GPIO low <3s, recovered (no countdown); data `Nx` batch size, Pi adds N to blips |
+| `mains_down` | critical | GPIO stable low ≥3s → countdown started (data `mins=<effective delay>`; 3 min adaptive after completed wake or configured delay) |
+| `mains_restored` | critical | Return proven continuously for 60s (countdown paused during proof); cancels countdown/resets, data `downtimeMs=` |
+| `wan_suspect` | handshake (log-only) | WAN failed continuously for 60s; Pi double-checks IP + web probes; no user alert/history/latch yet |
+| `wan_down` | critical | Confirmed WAN latch (`src=pi` from Pi `wan_confirm`, or `src=auto` after 60s Pi silence) → starts WAN countdown, Pi alerts/opens history |
+| `wan_cleared` | handshake (log-only) | Suspect cleared: ESP self-recovery (`src=self`), Pi false alarm (`src=pi`), or stale confirm after recovery (`src=recovered`); clears Pi pending/latch with no alert |
+| `wan_restored` | critical | Fresh valid up after confirmed WAN outage (restore/wake requires 30s sustain); Pi silently drops restores shorter than 60s |
+| `shutdown_mains_start` / `shutdown_wan_start` | critical | timer expired → webhook to node; Pi schedules PVE offline verification |
+| `shutdown_manual_start` | critical | manual `/off` commanded; Pi schedules PVE offline verification |
+| `shutdown_retry` | warning | `/off` while flags already say down re-arms webhook without new cause/start; Pi schedules deduped manual offline verification |
+| `shutdown_webhook_ok` | info (dropped by Pi) | agent ACK means "shutdown initiated", not "server off"; skipped silently |
+| `shutdown_webhook_failed` | info (coalesced) | failed webhook attempt, data `attempt=N`; Pi renders "attempt N of 6" |
+| `webhook_gave_up` | critical | 6 failed webhook attempts; flags stay set and wake logic remains armed; Pi alerts honestly |
 | `shutdown_complete` | info (legacy, pre-V7.2 only) | transitional "Shutdown In Progress" — V7.2+ doesn't emit it; PVE-API "Confirmed Offline" is the sole offline authority (agent ACK ≠ server off: LXCs take minutes) |
-| `wake_sequence_start` | critical | wake requested; waiting for power to settle (no WOL sent yet — "Preparing to Wake"; verifies nothing, only `online_confirmed` triggers PVE verify to avoid duplicate "Confirmed Online") |
+| `wake_sequence_start` | critical | wake requested; waiting for power to settle — "Preparing to Wake", no WOL sent yet; Pi does not verify from this event |
 | `wol_dispatched` | warning | settle/strict wait complete → initial WOL burst actually sent |
-| `wake_aborted` | warning | strict-wait abort because mains fell again; no signal sent |
-| `wol_rexmitted` | warning | Proxmox not up, re-sending (re-send n of 5 after initial burst) |
-| `wake_failed` | critical | initial WOL burst + 5 re-sends exhausted |
-| `esp_booted` (+reset reason) | info | boot |
-| `event_log_gap` | warning | reconciler seq jump |
-| `sensor_blind` / `sensor_back` | warning/info | WiFi/ESP32 unreachable ≥45s |
+| `wake_aborted` | warning | strict-wait abort because mains stayed down >10s; no signal sent |
+| `power_unstable` | warning | once after 1h stuck waiting while power keeps flapping; server stays off until steady |
+| `wol_rexmitted` | warning | liveness still down after 120s, re-sending (data `attempt=n/5` after initial burst) |
+| `wake_failed` | critical | initial WOL burst + 5 re-sends exhausted (final burst gets a full 120s grace) |
+| `online_confirmed` | critical (Pi verify only) | liveness success / wake complete; clears flags/failure windows; Pi runs PVE verification ("Proxmox Confirmed Online" is the sole online voice, no duplicate direct notification) |
+| `manual_on` | info | `/on` accepted (flags cancelled or manual wake); Pi wording says waiting for settle before WOL |
+| `manual_override` | warning | `/on` during active countdown suppresses auto-shutdown until both mains and WAN are up |
+| `gpio_test` | info | bench `set_gpio_test` override applied |
+| `mains_delay_set` / `wan_timeout_set` | info | delay updated, data `Nmin`; Pi edits pending confirmation message live (falls back to coalesced summary) |
+| `esp_booted` (+reset reason) | info | boot; Pi clears WAN latch/pending |
+| `event_log_gap` | warning (Pi) | reconciler seq jump |
+| `sensor_blind` / `sensor_back` | warning/info (Pi) | ESP/WiFi unreachable ≥45s / recovered (announced once per outage) |
+| `system_info` | critical (Pi) | PVE verification messages: "Proxmox Confirmed Online/Offline", "Verification Timeout" |
 
 ## Appendix B — Timing Constants (single authority: firmware `/state`, TG-adjustable where noted)
 
 | Constant | Default | Adjustable |
 |---|---|---|
-| GPIO debounce | 500ms | no |
-| Mains confirm (stable low) | 3s | no |
-| Mains shutdown delay | 5 min | `/mainsdelay` 1–720 min |
-| WAN shutdown delay | 10 min | `/wantimeout` 5–120 min |
+| GPIO sample interval | 50ms | no |
+| Mains confirm (stable low or high) | 3s | no |
+| Mains shutdown delay | 5 min | `/mainsdelay` 1–720 min (`reset` → 5) |
+| Mains real-return proof (pauses countdown) | 60s | no |
+| Adaptive post-wake mains delay | 3 min within 1h of a completed wake, else configured delay | no (derived) |
+| WAN probe interval / per-target timeout | 15s / 2s (`8.8.8.8:53`, `1.1.1.1:53`, any success = up) | no |
+| WAN suspect window | 60s continuous fail | no |
+| WAN Pi-confirm wait / auto-confirm | Pi probes IP + web; ESP auto-confirms `src=auto` after 60s Pi silence | no |
+| WAN shutdown delay | 10 min | `/wantimeout` 5–120 min (`reset` → 10) |
+| WAN restore sustain | 30s | no |
+| Pi WAN alert minimum | 60s (shorter restores dropped silently) | no |
 | Restore settle before WOL | 30s | no |
+| Wake flutter guard | >2 mains flips → strict 5 min continuous mains, 30 min flap memory; abort after 10s down during strict wait; `power_unstable` once after 1h waiting | no |
 | Wake liveness check | ICMP ping + TCP :8006, every 15s | no |
-| Re-WOL after | 120s (max 5 re-sends after initial burst) | no |
+| Re-WOL after | 120s (max 5 re-sends after initial burst; 6 bursts total; final burst gets 120s grace) | no |
 | Shutdown webhook retry | 10s (max 6) | no |
+| Countdown NVS persist | ~60s while live (plus transitions) | no |
+| Pi reconciler poll / sensor-blind threshold | 15s / 45s | no |
+| Pi info coalescing window | 90s | no |
