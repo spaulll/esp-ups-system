@@ -14,12 +14,17 @@ NotifyAccess=main
 User=root
 Group=root
 
+# Fresh hosts: systemd creates/owns /var/lib/ups-monitor (0700) and makes it
+# writable for this service before start; deploy-pi.sh also pre-creates it.
+StateDirectory=ups-monitor
+StateDirectoryMode=0700
+
 # Hardening
 NoNewPrivileges=true
 ProtectHome=true
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=/var/lib/ups-monitor /var/log
+ReadWritePaths=/var/log
 
 [Install]
 WantedBy=multi-user.target

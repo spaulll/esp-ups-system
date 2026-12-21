@@ -57,9 +57,10 @@ def _load_pi_module():
     )
     assert r.returncode == 0, f"inject failed: {r.stderr}"
 
+    # main() configures logging; importing the module must never touch
+    # /var/log or any host path.
     mod = types.ModuleType("upsmonitor")
     mod.__dict__.setdefault("__name__", "upsmonitor")
-    # basicConfig would open /var/log/ups-monitor.log at import time.
     with mock.patch.object(logging, "basicConfig"):
         exec(compile(r.stdout, "upsmonitor", "exec"), mod.__dict__)
     mod.log.handlers.clear()

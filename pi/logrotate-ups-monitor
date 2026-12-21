@@ -1,4 +1,6 @@
 # logrotate for UPS Monitor v2 — weekly, keep 8 (UPGRADE_PLAN Phase 2)
+# copytruncate preserves the 0600 mode created/tightened by ups-monitor.py;
+# create documents the safe permissions should rotation ever switch modes.
 /var/log/ups-monitor.log {
     weekly
     rotate 8
@@ -6,5 +8,6 @@
     delaycompress
     missingok
     notifempty
+    create 0600 root root
     copytruncate
 }

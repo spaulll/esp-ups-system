@@ -87,11 +87,29 @@ WAN_PROBE_TIMEOUT = 5
 LOG_FILE     = "/var/log/ups-monitor.log"
 # ============================================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler()],
-)
+
+class _SecureFileHandler(logging.FileHandler):
+    """FileHandler that creates and keeps LOG_FILE root-only (0600).
+
+    logrotate's copytruncate preserves that mode across rotations; tightening
+    on every open also repairs logs left world-readable by older versions.
+    """
+
+    def _open(self):
+        fd = os.open(self.baseFilename,
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, self.mode, encoding=self.encoding)
+
+
+def _setup_logging():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[_SecureFileHandler(LOG_FILE), logging.StreamHandler()],
+    )
+
+
 log = logging.getLogger(__name__)
 
 if TG_PROXY and TG_PROXY.startswith("socks"):
@@ -2707,6 +2725,7 @@ def _expire_pending_confirmations(now=None):
 
 # ===================== MAIN =====================
 def main():
+    _setup_logging()
     _load_seq()
     _load_counters()
     _load_outage()
