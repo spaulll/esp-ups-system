@@ -148,3 +148,46 @@ def test_history_malformed_timestamps_do_not_crash(pm):
     reply = pm.handle_command("/history", None)
     assert "Outage History" in reply, reply
     assert "→" in reply, reply
+
+
+def test_short_wan_flap_does_not_discard_open_mains_history(pm):
+    pm.process_event("mains_down", 1, {"event": "mains_down", "data": "mins=5"})
+    pm.process_event("wan_restored", 2,
+                     {"event": "wan_restored", "data": "downtimeMs=14000"})
+    hist = pm._load_history()
+    assert len(hist) == 1 and hist[0]["cause"] == "mains", hist
+    assert hist[0]["end"] is None, hist
+
+
+def test_wan_restored_does_not_close_open_mains_history(pm):
+    pm.process_event("mains_down", 1, {"event": "mains_down", "data": "mins=5"})
+    pm.process_event("wan_restored", 2,
+                     {"event": "wan_restored", "data": "downtimeMs=125000"})
+    hist = pm._load_history()
+    assert len(hist) == 1 and hist[0]["cause"] == "mains", hist
+    assert hist[0]["end"] is None, hist
+
+
+def test_short_wan_flap_still_discards_open_wan_history(pm):
+    pm._history_open("wan", shutdown=True)
+    pm.process_event("wan_restored", 2,
+                     {"event": "wan_restored", "data": "downtimeMs=14000"})
+    assert pm._load_history() == []
+
+
+def test_wan_restored_closes_open_wan_history(pm):
+    pm._history_open("wan", shutdown=True)
+    pm.process_event("wan_restored", 2,
+                     {"event": "wan_restored", "data": "downtimeMs=125000"})
+    hist = pm._load_history()
+    assert len(hist) == 1 and hist[0]["cause"] == "wan", hist
+    assert hist[0]["end"] is not None and hist[0]["downtime_sec"] == 125, hist
+
+
+def test_mains_restore_does_not_close_open_wan_history(pm):
+    pm._history_open("wan", shutdown=True)
+    pm.process_event("mains_restored", 2,
+                     {"event": "mains_restored", "data": "downtimeMs=30000"})
+    hist = pm._load_history()
+    assert len(hist) == 1 and hist[0]["cause"] == "wan", hist
+    assert hist[0]["end"] is None, hist

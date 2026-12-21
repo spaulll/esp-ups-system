@@ -819,16 +819,20 @@ def _history_open(cause, shutdown=False):
     _save_history(entries)
 
 
-def _history_close(downtime_sec=None, min_sec=0):
+def _history_close(downtime_sec=None, min_sec=0, cause=None):
     """Close the open outage entry, if any.
 
     min_sec drops short flaps entirely (no entry left behind): used for WAN
     so a 14s TCP hiccup never becomes a /history line. Mains keeps min 0 —
     every confirmed mains cut is worth recording.
+    When cause is given, only an open entry of that cause is touched; a
+    restore/flap of one kind must never close or pop an unrelated outage.
     Unknown span stays honest.
     """
     entries = _load_history()
     if entries and entries[-1].get("end") is None:
+        if cause is not None and entries[-1].get("cause") != cause:
+            return
         try:
             span = int(downtime_sec) if downtime_sec is not None else None
         except Exception:
@@ -1718,7 +1722,7 @@ def process_event(evt, seq, data):
             log.debug(f"dropping sub-threshold {evt} ({secs}s, seq={seq})")
             _wan_confirmed = False
             _clear_wan_pending("wan_restored event")
-            _history_close(secs, min_sec=WAN_ALERT_MIN_SEC)
+            _history_close(secs, min_sec=WAN_ALERT_MIN_SEC, cause="wan")
             return
     taxonomy = EVENT_TAXONOMY.get(evt)
     if not taxonomy:
@@ -1741,7 +1745,7 @@ def process_event(evt, seq, data):
     elif evt == "shutdown_manual_start":
         _history_open("manual", shutdown=True)
     elif evt == "mains_restored":
-        _history_close(_event_downtime_sec(data))
+        _history_close(_event_downtime_sec(data), cause="mains")
         # The outage is over — drop the start stamp so a later unrelated
         # manual /off + /on can't report "Power was out for 2d 4h".
         with _lock:
@@ -1751,7 +1755,8 @@ def process_event(evt, seq, data):
     elif evt == "wan_restored":
         _wan_confirmed = False
         _clear_wan_pending("wan_restored event")
-        _history_close(_event_downtime_sec(data), min_sec=WAN_ALERT_MIN_SEC)
+        _history_close(_event_downtime_sec(data), min_sec=WAN_ALERT_MIN_SEC,
+                       cause="wan")
     if evt in VERIFY_ONLINE:
         # Single online voice: the ESP's own liveness message would double
         # the PVE-verified confirmation minutes later. Verify (which notifies)
