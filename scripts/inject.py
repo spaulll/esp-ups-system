@@ -37,12 +37,16 @@ def main():
 
     path = args[0]
     text = open(path).read()
-    out = fill(text)
 
-    missing = sorted(set(TOKEN_RX.findall(out)))
+    # Check placeholders against the source, not the substituted output: a
+    # legitimate env value may itself contain a token-shaped substring.
+    missing = sorted({name for name in TOKEN_RX.findall(text)
+                      if name not in os.environ})
     if missing:
         print("UNFILLED PLACEHOLDERS: " + ", ".join(missing), file=sys.stderr)
         return 1
+
+    out = fill(text)
 
     if inplace:
         open(path, "w").write(out)

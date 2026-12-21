@@ -80,6 +80,24 @@ def test_load_env_errors_do_not_leak_contents(tmp_path):
     assert r.returncode == 1 and "cannot read" in r.stderr
 
 
+def test_inject_allows_token_shaped_env_values(tmp_path):
+    src = tmp_path / "src.txt"
+    src.write_text("value=__VALUE__\n")
+    marker_val = "pre__" + "KEEP" + "__post"
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "inject.py"), str(src)],
+        capture_output=True, text=True,
+        env={"PATH": SAFE_PATH, "VALUE": marker_val})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == f"value={marker_val}\n"
+
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "inject.py"), str(src)],
+        capture_output=True, text=True, env={"PATH": SAFE_PATH})
+    assert r.returncode == 1
+    assert "UNFILLED PLACEHOLDERS: VALUE" in r.stderr
+
+
 def test_deploy_shells_parse_both_scripts():
     for script in (DEPLOY_PI, DEPLOY_OTA):
         r = subprocess.run(["bash", "-n", str(script)],
