@@ -9,12 +9,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 [ -f .env ] || { echo ".env missing — cp .env.example .env"; exit 1; }
-set -a; . ./.env; set +a
+ENV_ASSIGNMENTS=$(python3 scripts/load_env.py .env) || {
+    echo "failed to parse .env safely"; exit 1;
+}
+eval "$ENV_ASSIGNMENTS"
 ESP="${ESP32_IP:?set ESP32_IP in .env}"
 OTA_PASS="${OTA_PASSWORD:?set OTA_PASSWORD in .env}"
 
 echo "==> 0. Gates: sanitize, stub check, fw version, clean tree, git tag"
-python3 scripts/sanitize.py >/dev/null   # hard gate: placeholders only, exit 1 = blocked
+if ! python3 scripts/sanitize.py >/dev/null; then
+    echo "REFUSING: sanitize gate failed — run python3 scripts/sanitize.py"
+    exit 1
+fi
 
 if grep -q "__STUB__" firmware/src/main.cpp; then
     echo "REFUSING: firmware is a Phase-0 stub (real fw lands in Phase 1)."
@@ -40,7 +46,10 @@ TMP=$(mktemp -d /dev/shm/ups-fw-XXXXX); trap 'rm -rf "$TMP"' EXIT
 
 echo "==> 1. Copy project to RAM + inject env"
 cp -r firmware "$TMP/firmware"
-python3 scripts/inject.py "$TMP/firmware/src/main.cpp" --inplace
+(umask 077; set -a; eval "$ENV_ASSIGNMENTS"; \
+    python3 scripts/inject.py "$TMP/firmware/src/main.cpp" --inplace)
+chmod 600 "$TMP/firmware/src/main.cpp"
+unset ENV_ASSIGNMENTS
 
 echo "==> 2. Build V$FW"
 pio run -d "$TMP/firmware"

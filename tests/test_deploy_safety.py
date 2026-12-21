@@ -1,0 +1,185 @@
+"""Phase 3.2 / 3.4: deploy permission, temp and credential-handling safety."""
+import glob
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+DEPLOY_PI = ROOT / "deploy" / "deploy-pi.sh"
+DEPLOY_OTA = ROOT / "deploy" / "ota-esp32.sh"
+LOAD_ENV = ROOT / "scripts" / "load_env.py"
+SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def _load_env_module():
+    spec = importlib.util.spec_from_file_location("load_env_test", LOAD_ENV)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_load_env_preserves_values_without_shell_expansion():
+    mod = _load_env_module()
+    text = "\n".join([
+        "PLAIN=hello world # trailing comment",
+        "HASH=abc#keep",
+        "EMPTY=   # blank",
+        "export EXPORTED=ok",
+        "SINGLE='a $HOME `id` $(touch pwned)'",
+        'DOUBLE="a \\"quoted\\" \\\\ value" # c',
+        "PASS=pa's$word`id`$(touch pwned)",
+    ]) + "\n"
+    values = mod.parse_env(text)
+    assert values["PLAIN"] == "hello world"
+    assert values["HASH"] == "abc#keep"
+    assert values["EMPTY"] == ""
+    assert values["EXPORTED"] == "ok"
+    assert values["SINGLE"] == "a $HOME `id` $(touch pwned)"
+    assert values["DOUBLE"] == 'a "quoted" \\ value'
+    assert values["PASS"] == "pa's$word`id`$(touch pwned)"
+
+
+def test_rendered_assignments_eval_literally_in_bash(tmp_path):
+    mod = _load_env_module()
+    marker = tmp_path / "pwned"
+    tricky = f"pa's$word`touch {marker}`$(touch {marker})#keep"
+    spaces = "a b ' c \" d # e"
+    rendered = mod.render_assignments({
+        "TRICKY": tricky,
+        "SPACES": spaces,
+        "EMPTY": "",
+    })
+    assert "export " not in rendered
+    script = rendered + '\nprintf "%s\\n%s\\n" "$TRICKY" "$SPACES"\n'
+    r = subprocess.run(["bash", "-c", script], cwd=str(tmp_path),
+                       capture_output=True, text=True,
+                       env={"PATH": SAFE_PATH, "HOME": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists(), "shell expanded parsed .env value"
+    assert r.stdout == f"{tricky}\n{spaces}\n"
+
+
+def test_load_env_errors_do_not_leak_contents(tmp_path):
+    bad = tmp_path / "bad.env"
+    bad.write_text("GOOD=1\nthis line leaks secretvalue-xyz\n")
+    r = subprocess.run([sys.executable, str(LOAD_ENV), str(bad)],
+                       capture_output=True, text=True, env={"PATH": SAFE_PATH})
+    assert r.returncode == 1
+    assert "line 2" in r.stderr
+    assert "secretvalue-xyz" not in r.stderr + r.stdout
+
+    missing = tmp_path / "missing.env"
+    r = subprocess.run([sys.executable, str(LOAD_ENV), str(missing)],
+                       capture_output=True, text=True, env={"PATH": SAFE_PATH})
+    assert r.returncode == 1 and "cannot read" in r.stderr
+
+
+def test_deploy_shells_parse_both_scripts():
+    for script in (DEPLOY_PI, DEPLOY_OTA):
+        r = subprocess.run(["bash", "-n", str(script)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+
+def test_deploy_scripts_never_source_or_put_passwords_in_argv():
+    pi = DEPLOY_PI.read_text()
+    ota = DEPLOY_OTA.read_text()
+    for text in (pi, ota):
+        assert "scripts/load_env.py" in text
+        assert "set -a; . ./.env" not in text
+        assert ". ./.env" not in text
+        assert ". .env" not in text
+
+    assert "sshpass -p" not in pi
+    assert 'SSHPASS="$PASS" sshpass -e' in pi
+    assert 'printf \'%s\\n\' "$PASS" | SSH "$PI"' in pi
+    assert "sudo -S -p '' bash -c $(printf '%q' \"$*\")" in pi
+    assert "echo '$PASS'" not in pi
+    # Safe parser values are exported only inside the inject subshell.
+    assert 'set -a; eval "$ENV_ASSIGNMENTS"' in pi
+    assert 'set -a; eval "$ENV_ASSIGNMENTS"' in ota
+
+
+def test_deploy_pi_permissions_and_temp_lifecycle_static():
+    text = DEPLOY_PI.read_text()
+    required = [
+        "mktemp -d /tmp/ups-pi-deploy.XXXXXX",
+        '[[ ! "$RMTMP" =~ ^/tmp/ups-pi-deploy\\.[A-Za-z0-9]+$ ]]',
+        "umask 077 && mktemp -d /tmp/ups-pi-deploy.XXXXXX",
+        'SSH "$PI" "rm -rf -- $(printf \'%q\' "$RMTMP")"',
+        "install -d -o root -g root -m 700 \\\n    /var/backups/ups-monitor /var/backups/ups-monitor/$STAMP",
+        "install -o root -g root -m 600 /usr/local/bin/ups-monitor.py",
+        "install -o root -g root -m 600 /etc/systemd/system/ups-monitor.service",
+        "install -o root -g root -m 700 $RMTMP/ups-monitor.py /usr/local/bin/ups-monitor.py",
+        "install -d -o root -g root -m 700 /var/lib/ups-monitor",
+        '(umask 077; set -a; eval "$ENV_ASSIGNMENTS";',
+    ]
+    for needle in required:
+        assert needle in text, needle
+    assert "$PI:/tmp/" not in text
+    assert "chmod 755 /usr/local/bin/ups-monitor.py" not in text
+    assert "SCP \"$TMP/ups-monitor.py\"     \"$PI:$RMTMP/ups-monitor.py\"" in text
+
+
+def _copy_dry_run_tree(dest):
+    files = [
+        "deploy/deploy-pi.sh",
+        "scripts/load_env.py",
+        "scripts/inject.py",
+        "scripts/sanitize.py",
+        "pi/ups-monitor.py",
+        "pi/ups-monitor.service",
+        "pi/logrotate-ups-monitor",
+    ]
+    for rel in files:
+        src = ROOT / rel
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def test_deploy_pi_dry_run_with_tricky_fake_env_does_not_execute_or_persist(tmp_path):
+    repo = tmp_path / "repo"
+    _copy_dry_run_tree(repo)
+    marker = tmp_path / "pwned"
+    tricky_pass = f"pa's$word`touch {marker}`$(touch {marker})#keep"
+    env_values = {
+        "TG_BOT_TOKEN": "test-tg-token",
+        "TG_CHAT_ID": "123456789",
+        "TG_OWNER_ID": "",
+        "TG_PROXY": "",
+        "NTFY_URL": "http://192.0.2.1:2586",
+        "NTFY_TOPIC": "ups",
+        "NOTIFY_TOKEN": "test-notify-token",
+        "ESP32_IP": "192.0.2.10",
+        "PROXMOX_IP": "192.0.2.20",
+        "PROXMOX_NODE": "prox",
+        "PVE_TOKEN": "test-pve-token",
+        "MAINS_DELAY_MIN": "5",
+        "WAN_TIMEOUT_MIN": "10",
+        "PI_SSH": "pi@192.0.2.10",
+        "PI_PASS": tricky_pass,
+    }
+    env_file = repo / ".env"
+    env_file.write_text("".join(f"{k}={v}\n" for k, v in env_values.items()))
+    env_file.chmod(0o600)
+
+    shm_before = set(glob.glob("/dev/shm/ups-pi-*"))
+    r = subprocess.run(
+        ["bash", "deploy/deploy-pi.sh", "--dry-run"],
+        cwd=str(repo), capture_output=True, text=True,
+        env={"PATH": SAFE_PATH, "HOME": str(tmp_path), "LANG": "C.UTF-8"},
+    )
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "dry-run OK: injected" in r.stdout
+    assert not marker.exists(), "fake .env command substitution executed"
+    assert tricky_pass not in r.stdout + r.stderr
+    assert not (repo / "deploy" / "artifacts").exists()
+    assert set(glob.glob("/dev/shm/ups-pi-*")) == shm_before, \
+        "dry-run left injected credentials in /dev/shm"
