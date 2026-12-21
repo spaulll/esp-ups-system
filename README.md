@@ -68,9 +68,11 @@ on this machine.
 Deploy hardening: the Pi monitor is installed root:root `0700`, backups are
 `0700` directories with `0600` files, `/var/lib/ups-monitor` is `0700` (also
 `StateDirectory=ups-monitor` in the unit), and logs are `0600` with logrotate
-`copytruncate`. OTA pre-flight (`scripts/ota_preflight.py`) fails closed on
-malformed `/state` JSON and refuses active incidents, countdowns, wake/shutdown
-progress, or GPIO test override.
+`copytruncate`. Timestamped deploy tags are created only after verified
+success (failed preflight/deploy leaves no tag). OTA pre-flight
+(`scripts/ota_preflight.py`) fails closed on malformed `/state` JSON and
+refuses active incidents, countdowns, wake/shutdown progress, or GPIO test
+override.
 
 ## Key timings and behavior (V9)
 

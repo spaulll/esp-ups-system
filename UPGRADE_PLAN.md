@@ -107,7 +107,7 @@ ups-system/
 - [x] Secrets flow in place: `.env` (git-ignored) + `.env.example` template; repo sources carry `__PLACEHOLDER__` tokens only (`scripts/sanitize.py --clean`); deploy injects via `scripts/inject.py` into `/dev/shm` — cred-embedded code never persisted locally
 - [x] Real `.env` created from template (chmod 600, key check passed)
 - [x] **Remaining (user):** **rotate the tokens v1 exposed** (TG bot token, PVE token secret, WiFi/OTA passes) before first deploy; live double-run of both scripts happens at first v2 deploy
-- [x] Add `git tag` discipline to deploy scripts (per-deploy `pi-<date>` / `esp-<date>` tags; dirty tree refuses to deploy)
+- [x] Add `git tag` discipline to deploy scripts (per-deploy `pi-<date>` / `esp-<date>` tags created only after verified success; dirty tree refuses to deploy)
 
 **Acceptance:** running each script twice in a row changes nothing and breaks nothing.
 
@@ -243,7 +243,7 @@ eval "$ENV_ASSIGNMENTS"                 # plain vars, not exported
 PI="${PI_SSH:?set PI_SSH in .env}"
 PASS="${PI_PASS:?set PI_PASS in .env}"
 
-# Gates: sanitize, no __STUB__, clean tree (unless --dry-run), git tag pi-<date>
+# Gates: sanitize, no __STUB__, clean tree (unless --dry-run)
 SSH() { SSHPASS="$PASS" sshpass -e ssh "$@"; }
 SCP() { SSHPASS="$PASS" sshpass -e scp "$@"; }
 SUDO() { printf '%s\n' "$PASS" | SSH "$PI" "sudo -S -p '' bash -c $(printf '%q' "$*")"; }
@@ -265,10 +265,11 @@ SUDO "install -d -o root -g root -m 700 /var/lib/ups-monitor && \
   install -o root -g root -m 644 $RMTMP/logrotate-ups-monitor /etc/logrotate.d/ups-monitor && \
   systemctl daemon-reload && systemctl restart ups-monitor && sleep 5 && \
   systemctl is-active ups-monitor && journalctl -u ups-monitor -n 10 --no-pager"
+# After verified success: create git tag pi-<date>
 ```
 
 Permissions/state notes:
-- Remote temp dir is private (`umask 077` + `mktemp -d`), validated, and removed by the EXIT trap even on failure.
+- Remote temp dir is private (`umask 077` + `mktemp -d`), validated, and removed by the EXIT trap even on failure. An unexpected `mktemp` result is refused without ever reaching cleanup's `rm -rf`.
 - Injected monitor is root:root `0700`; backup dir is `0700` with `0600` files; service/logrotate files are `0644`.
 - `/var/lib/ups-monitor` is pre-created root:root `0700`; the unit also uses `StateDirectory=ups-monitor` + `StateDirectoryMode=0700` for fresh hosts, and `ReadWritePaths=/var/log`.
 - `SUDO` passes the password on stdin and uses `printf %q` quoting; no password in argv.
@@ -288,7 +289,7 @@ ESP="${ESP32_IP:?set ESP32_IP in .env}"
 OTA_PASS="${OTA_PASSWORD:?set OTA_PASSWORD in .env}"
 FW=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' firmware/src/main.cpp)
 
-# Gates: sanitize, no __STUB__, clean tree, git tag esp-<date>, pio present
+# Gates: sanitize, no __STUB__, clean tree, pio present
 TMP=$(mktemp -d /dev/shm/ups-fw-XXXXX); trap 'rm -rf "$TMP"' EXIT
 cp -r firmware "$TMP/firmware"
 (umask 077; set -a; eval "$ENV_ASSIGNMENTS"; \
@@ -300,7 +301,7 @@ pio run -d "$TMP/firmware"
 curl -sf -m 5 "http://$ESP/state" -o "$TMP/state.json"
 python3 scripts/ota_preflight.py "$TMP/state.json"   # fails closed on bad JSON
 OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
-# Verify after reboot: GET /state fw matches FW_VERSION.
+# Verify after reboot: GET /state fw matches FW_VERSION; then create git tag esp-<date>.
 # NB: firmware.bin embeds WiFi/OTA creds — never archive it locally.
 # Rollback = git checkout <old tag> + re-run this script.
 ```
@@ -311,7 +312,7 @@ OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 
 ### 7.3 Rollout discipline
 - [x] `python3 scripts/sanitize.py` clean before **every** commit and before any push — placeholders only in git
-- [x] Git tag before every deploy; Pi → human `/status` check after; ESP32 → only in §7.2 pre-flight-clean state
+- [x] Git tag per verified deploy (timestamped `pi-<date>` / `esp-<date>` only after successful install/OTA verification — failed preflight/deploy leaves no tag); Pi → human `/status` check after; ESP32 → only in §7.2 pre-flight-clean state
 - [x] First firmware deploy uses a **drill GPIO** (`set_gpio_test`) so the full state machine is exercised on the bench before the optocoupler is even wired
 - [x] No cred-embedded artifacts (injected sources, `firmware.bin`) stored locally — private `/dev/shm` copies die with the script
 - [x] Rotate any token that ever appeared in a commit, log, or chat export
