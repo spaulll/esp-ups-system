@@ -1,6 +1,7 @@
 """Phase 3.2 / 3.4: deploy permission, temp and credential-handling safety."""
 import glob
 import importlib.util
+import json
 import os
 import shutil
 import stat
@@ -285,9 +286,62 @@ def test_ota_upload_passes_password_via_env_not_argv():
     env_line = "OTA_" + "PASSWORD=$OTA_PASS"
     assert env_line + ' pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"' in text
     assert "--auth" not in text
-    # platformio.ini consumes the same env variable at upload time.
+    # platformio.ini uses the custom uploader, which reads OTA_PASSWORD from
+    # env and calls espota in-process (no password in argv/log output).
     ini = (ROOT / "firmware" / "platformio.ini").read_text()
-    assert "${sysenv.OTA_PASSWORD}" in ini
+    assert "upload_protocol = espota" in ini
+    assert "upload_command =" in ini
+    assert "ota_upload.py" in ini
+    assert "--espota" in ini
+    assert "${sysenv.OTA_PASSWORD}" not in ini
+    assert "upload_flags" not in ini
+
+
+def test_ota_upload_helper_reads_password_from_env_only(tmp_path):
+    record = tmp_path / "record.json"
+    fake = tmp_path / "espota.py"
+    fake.write_text(
+        "import json, os\n"
+        "PROGRESS = False\n"
+        "TIMEOUT = 0\n"
+        "FLASH = 0\n"
+        "def serve(remoteAddr, localAddr, remotePort, localPort, password,\n"
+        "          filename, command=FLASH):\n"
+        "    with open(os.environ['FAKE_RECORD'], 'w') as f:\n"
+        "        json.dump({'remoteAddr': remoteAddr, 'localAddr': localAddr,\n"
+        "                   'remotePort': remotePort, 'localPort': localPort,\n"
+        "                   'password': password, 'filename': filename,\n"
+        "                   'command': command, 'progress': PROGRESS,\n"
+        "                   'timeout': TIMEOUT}, f)\n"
+        "    return 0\n"
+    )
+    image = tmp_path / "firmware.bin"
+    image.write_bytes(b"fake")
+    fake_pass = "test-" + "ota-pass"
+    env = {
+        "PATH": SAFE_PATH,
+        "OTA_PASSWORD": fake_pass,
+        "FAKE_RECORD": str(record),
+    }
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "firmware" / "ota_upload.py"),
+         "--espota", str(fake), "--host", "192.0.2.10", "--image", str(image)],
+        capture_output=True, text=True, env=env)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert fake_pass not in r.stdout + r.stderr
+    data = json.loads(record.read_text())
+    assert data["password"] == fake_pass
+    assert data["remoteAddr"] == "192.0.2.10"
+    assert data["filename"] == str(image)
+    assert data["command"] == 0
+    assert data["progress"] is True and data["timeout"] == 10
+
+    missing = subprocess.run(
+        [sys.executable, str(ROOT / "firmware" / "ota_upload.py"),
+         "--espota", str(fake), "--host", "192.0.2.10", "--image", str(image)],
+        capture_output=True, text=True, env={"PATH": SAFE_PATH})
+    assert missing.returncode != 0
+    assert "OTA_PASSWORD not set" in missing.stderr
 
 
 def _make_ota_harness_repo(tmp_path):
@@ -299,6 +353,7 @@ def _make_ota_harness_repo(tmp_path):
         "scripts/sanitize.py",
         "scripts/ota_preflight.py",
         "firmware/platformio.ini",
+        "firmware/ota_upload.py",
         "firmware/src/main.cpp",
         ".gitignore",
     ]
