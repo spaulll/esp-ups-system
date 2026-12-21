@@ -44,7 +44,7 @@ Wall mains ──→ 5V USB adapter ──→ PC817 optocoupler ──→ ESP32 
 | Optocoupler hardware bring-up | ✅ Wired, verified — 20/20 matrix passed |
 | Production hardening (`TODO.md` Phases 0–3) | ✅ Implemented and committed |
 | Documentation + automated verification (`TODO.md` Phase 4) | ✅ Docs synced, automated checks green |
-| Manual bench checklist / live rollout | ⏸ Operator-gated — no push, deploy, or OTA performed |
+| Manual bench checklist / live rollout | ⏸ Operator-gated — no live deploy or OTA performed |
 
 ## Repository layout
 
