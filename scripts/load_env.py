@@ -6,8 +6,9 @@ Never executes or expands shell syntax from the file: values containing
 emitted single-quoted via shlex.quote for `eval` by the caller.
 
 Assignments are deliberately *not* exported. Deploy scripts eval them as
-shell variables and export them only inside the short-lived `inject.py`
-subshell, so child processes (ssh/scp/pio/curl) do not inherit credentials
+shell variables and export them only to the short-lived step that needs them
+(the `inject.py` subshell, or solely `OTA_PASSWORD` to the `pio` upload
+process), so other child processes (ssh/scp/curl) do not inherit credentials
 they do not need.
 
 Usage:  eval "$(python3 scripts/load_env.py .env)"

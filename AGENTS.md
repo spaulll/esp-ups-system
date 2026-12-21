@@ -27,8 +27,9 @@ gates, and locked architecture decisions (Appendix A/B). Read it before any work
   deploy scripts write injected copies to `/dev/shm` and delete them on exit.
   Cred-embedded code or `firmware.bin` is **never persisted on this machine**.
 - `scripts/load_env.py` parses `.env` without shell evaluation; deploy scripts
-  eval non-exported shell vars and export values only inside the short-lived
-  `inject.py` subshell. Never `source`/`. ./.env`.
+  eval non-exported shell vars and export values only to the short-lived step
+  that needs them (the `inject.py` subshell, and solely `OTA_PASSWORD` to the
+  `pio` upload process). Never `source`/`. ./.env`.
 - Targets receive creds **embedded in the code itself**: the Pi's pushed
   `ups-monitor.py` is self-contained (no `.env`, no `EnvironmentFile` on the Pi);
   firmware gets creds at compile time. Pi deploy uses `sshpass -e` (`SSHPASS`),

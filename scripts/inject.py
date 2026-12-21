@@ -2,12 +2,15 @@
 """
 inject.py — fill __PLACEHOLDER__ tokens from environment variables.
 
-Used by deploy scripts: source .env, pipe a source file through this,
-push the result straight to the target (or build from it inside /dev/shm).
-The cred-embedded output is NEVER written to persistent disk here.
+Used by deploy scripts: parse .env with scripts/load_env.py into plain shell
+variables, export them only inside a short-lived subshell around this
+command, and pipe a source file through it — pushing the result straight to
+the target (or building from it inside /dev/shm). The cred-embedded output is
+NEVER written to persistent disk here.
 
 Usage:
-  source .env && python3 scripts/inject.py pi/ups-monitor.py > /dev/shm/out.py
+  (set -a; eval "$(python3 scripts/load_env.py .env)"; \
+      python3 scripts/inject.py pi/ups-monitor.py > /dev/shm/out.py)
   python3 scripts/inject.py /dev/shm/fw/src/main.cpp --inplace
 
 Exits non-zero if any placeholder has no matching env var.

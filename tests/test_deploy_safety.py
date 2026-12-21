@@ -101,7 +101,7 @@ def test_deploy_scripts_never_source_or_put_passwords_in_argv():
     assert 'printf \'%s\\n\' "$PASS" | SSH "$PI"' in pi
     assert "sudo -S -p '' bash -c $(printf '%q' \"$*\")" in pi
     assert "echo '$PASS'" not in pi
-    # Safe parser values are exported only inside the inject subshell.
+    # Safe parser values are exported only to the short-lived steps that need them.
     assert 'set -a; eval "$ENV_ASSIGNMENTS"' in pi
     assert 'set -a; eval "$ENV_ASSIGNMENTS"' in ota
 

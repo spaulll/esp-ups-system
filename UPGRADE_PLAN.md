@@ -218,7 +218,7 @@ ups-system/
 
 > **Secret flow (non-negotiable):** real creds live ONLY in `.env` on this dev machine (chmod 600, git-ignored, template: `.env.example`).
 > Repo sources carry `__PLACEHOLDER__` tokens only — `scripts/sanitize.py` enforces this (run before every commit and before any push).
-> Deploy scripts parse `.env` with `scripts/load_env.py` (never shell-source it); values are plain non-exported shell variables and are exported only inside the short-lived `inject.py` subshell. Injected copies live inside `/dev/shm` (RAM) with private permissions and are deleted on exit.
+> Deploy scripts parse `.env` with `scripts/load_env.py` (never shell-source it); values are plain non-exported shell variables and are exported only to the short-lived step that needs them (the `inject.py` subshell; solely `OTA_PASSWORD` to the `pio` upload process). Injected copies live inside `/dev/shm` (RAM) with private permissions and are deleted on exit.
 > Creds are embedded in the pushed code itself: the Pi has **no** `.env` and no `EnvironmentFile`; firmware gets creds at compile time.
 > Cred-embedded code and firmware binaries are NEVER written to persistent disk on this machine; `/dev/shm` copies die with the script.
 

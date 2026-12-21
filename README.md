@@ -59,10 +59,11 @@ tests/         Pi/deploy/service/sanitize pytest suite
 
 Secrets live only in a git-ignored `.env` (chmod 600, template `.env.example`).
 Sources carry `__PLACEHOLDER__` tokens. Deploy scripts parse `.env` with
-`scripts/load_env.py` (no shell evaluation), export values only inside the
-short-lived `inject.py` subshell, build injected copies in `/dev/shm`, and
-clean them up on exit. Cred-embedded code and firmware binaries are never
-persisted on this machine.
+`scripts/load_env.py` (no shell evaluation), export values only to the
+short-lived step that needs them (`inject.py` subshell; `OTA_PASSWORD` only
+to the `pio` upload process), build injected copies in `/dev/shm`, and clean
+them up on exit. Cred-embedded code and firmware binaries are never persisted
+on this machine.
 
 Deploy hardening: the Pi monitor is installed root:root `0700`, backups are
 `0700` directories with `0600` files, `/var/lib/ups-monitor` is `0700` (also
