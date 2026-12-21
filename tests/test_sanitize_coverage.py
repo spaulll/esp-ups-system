@@ -60,6 +60,21 @@ def test_skip_directories_still_ignored(tmp_path, monkeypatch):
     assert list(mod.iter_files()) == []
 
 
+def test_cleaning_notify_token_query_preserves_delimiter():
+    mod = _load_sanitize()
+    secret = "synthetic" + "notifytoken"
+    source = "http://192.0.2.1/notify?token=" + secret
+    cleaned = mod.clean(source)
+    assert cleaned == "http://192.0.2.1/notify?token=__NOTIFY_TOKEN__"
+    assert mod.scan(cleaned) == {}
+    assert mod.clean(cleaned) == cleaned
+
+    source2 = "http://192.0.2.1/notify?event=mains_down&token=" + secret
+    assert mod.clean(source2) == (
+        "http://192.0.2.1/notify?event=mains_down&token=__NOTIFY_TOKEN__"
+    )
+
+
 def test_cleaning_new_formats_is_idempotent(tmp_path, monkeypatch):
     mod = _load_sanitize()
     monkeypatch.setattr(mod, "ROOT", tmp_path)
