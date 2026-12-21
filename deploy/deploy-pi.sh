@@ -21,7 +21,7 @@ eval "$ENV_ASSIGNMENTS"
 PI="${PI_SSH:?set PI_SSH in .env}"
 PASS="${PI_PASS:?set PI_PASS in .env}"
 
-echo "==> 0. Gates: sanitize, stub check, clean tree, git tag"
+echo "==> 0. Gates: sanitize, stub check, clean tree"
 if ! python3 scripts/sanitize.py >/dev/null; then
     echo "REFUSING: sanitize gate failed — run python3 scripts/sanitize.py"
     exit 1
@@ -37,12 +37,6 @@ done
 if [ "$DRY" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
     echo "REFUSING: dirty git tree — commit first so the tag matches the code."
     exit 1
-fi
-
-TAG="pi-$(date +%Y%m%d-%H%M%S)"
-if [ "$DRY" -eq 0 ]; then
-    git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git tag "$TAG"
-    echo "tagged $TAG"
 fi
 
 SSH() { SSHPASS="$PASS" sshpass -e ssh "$@"; }
@@ -90,6 +84,7 @@ echo "==> 2. Remote private temp dir + backup"
 RMTMP=$(SSH "$PI" 'umask 077 && mktemp -d /tmp/ups-pi-deploy.XXXXXX')
 if [[ ! "$RMTMP" =~ ^/tmp/ups-pi-deploy\.[A-Za-z0-9]+$ ]]; then
     echo "REFUSING: unexpected remote temp dir"
+    RMTMP=""   # unvalidated path must never reach cleanup's rm -rf
     exit 1
 fi
 SUDO "install -d -o root -g root -m 700 \
@@ -117,4 +112,7 @@ SUDO "install -d -o root -g root -m 700 /var/lib/ups-monitor && \
   systemctl daemon-reload && systemctl restart ups-monitor && sleep 5 && \
   systemctl is-active ups-monitor && journalctl -u ups-monitor -n 10 --no-pager"
 
+TAG="pi-$(date +%Y%m%d-%H%M%S)"
+git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git tag "$TAG"
+echo "tagged $TAG"
 echo "Deploy OK — /status from Telegram is the human check."

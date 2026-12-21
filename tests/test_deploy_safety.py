@@ -119,12 +119,16 @@ def test_deploy_pi_permissions_and_temp_lifecycle_static():
         "install -o root -g root -m 700 $RMTMP/ups-monitor.py /usr/local/bin/ups-monitor.py",
         "install -d -o root -g root -m 700 /var/lib/ups-monitor",
         '(umask 077; set -a; eval "$ENV_ASSIGNMENTS";',
+        'RMTMP=""   # unvalidated path must never reach cleanup\'s rm -rf',
     ]
     for needle in required:
         assert needle in text, needle
     assert "$PI:/tmp/" not in text
     assert "chmod 755 /usr/local/bin/ups-monitor.py" not in text
     assert "SCP \"$TMP/ups-monitor.py\"     \"$PI:$RMTMP/ups-monitor.py\"" in text
+    assert text.index("systemctl is-active ups-monitor") < text.index('TAG="pi-')
+    ota = DEPLOY_OTA.read_text()
+    assert ota.index('GOT=$(python3') < ota.index('TAG="esp-')
 
 
 def _copy_dry_run_tree(dest):
@@ -144,11 +148,8 @@ def _copy_dry_run_tree(dest):
         shutil.copy2(src, dst)
 
 
-def test_deploy_pi_dry_run_with_tricky_fake_env_does_not_execute_or_persist(tmp_path):
-    repo = tmp_path / "repo"
-    _copy_dry_run_tree(repo)
-    marker = tmp_path / "pwned"
-    tricky_pass = f"pa's$word`touch {marker}`$(touch {marker})#keep"
+def _prepare_pi_repo(dest, tricky_pass):
+    _copy_dry_run_tree(dest)
     env_values = {
         "TG_BOT_TOKEN": "test-tg-token",
         "TG_CHAT_ID": "123456789",
@@ -166,9 +167,46 @@ def test_deploy_pi_dry_run_with_tricky_fake_env_does_not_execute_or_persist(tmp_
         "PI_SSH": "pi@192.0.2.10",
         "PI_PASS": tricky_pass,
     }
-    env_file = repo / ".env"
+    env_file = dest / ".env"
     env_file.write_text("".join(f"{k}={v}\n" for k, v in env_values.items()))
     env_file.chmod(0o600)
+    return dest
+
+
+def _git_base_env(tmp_path):
+    return {
+        "PATH": SAFE_PATH,
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+
+
+def _init_git_repo(repo, base_env):
+    for cmd in (["git", "init", "-q"], ["git", "add", "."],
+                ["git", "commit", "-q", "-m", "init"]):
+        r = subprocess.run(cmd, cwd=str(repo), env=base_env,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, (cmd, r.stdout, r.stderr)
+
+
+def _git_tags(repo, base_env):
+    r = subprocess.run(["git", "tag", "--list"], cwd=str(repo), env=base_env,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    return r.stdout.splitlines()
+
+
+def test_deploy_pi_dry_run_with_tricky_fake_env_does_not_execute_or_persist(tmp_path):
+    repo = tmp_path / "repo"
+    marker = tmp_path / "pwned"
+    tricky_pass = f"pa's$word`touch {marker}`$(touch {marker})#keep"
+    _prepare_pi_repo(repo, tricky_pass)
 
     shm_before = set(glob.glob("/dev/shm/ups-pi-*"))
     r = subprocess.run(
@@ -185,6 +223,45 @@ def test_deploy_pi_dry_run_with_tricky_fake_env_does_not_execute_or_persist(tmp_
         "dry-run left injected credentials in /dev/shm"
 
 
+def test_deploy_pi_rejects_unexpected_remote_temp_dir_without_cleanup_rm(tmp_path):
+    repo = tmp_path / "repo"
+    _prepare_pi_repo(repo, "test-pi-pass")
+    base_env = _git_base_env(tmp_path)
+    _init_git_repo(repo, base_env)
+
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    log = tmp_path / "ssh.log"
+    sshpass = fakebin / "sshpass"
+    sshpass.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = -e ] && shift\n"
+        "exec \"$@\"\n"
+    )
+    sshpass.chmod(0o755)
+    ssh = fakebin / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\n"
+        "printf 'ssh_args=%s\\n' \"$*\" >> \"$HARNESS_LOG\"\n"
+        "printf '%s\\n' '/tmp/ups-pi-deploy.BAD!;echo pwned'\n"
+    )
+    ssh.chmod(0o755)
+
+    env = dict(base_env)
+    env["PATH"] = f"{fakebin}:{SAFE_PATH}"
+    env["HARNESS_LOG"] = str(log)
+    shm_before = set(glob.glob("/dev/shm/ups-pi-*"))
+    r = subprocess.run(["bash", "deploy/deploy-pi.sh"], cwd=str(repo),
+                       env=env, capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "unexpected remote temp dir" in r.stdout + r.stderr, r.stdout + r.stderr
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1, f"unvalidated path reached cleanup: {lines}"
+    assert all("rm -rf" not in l for l in lines), lines
+    assert not [t for t in _git_tags(repo, base_env) if t.startswith("pi-")]
+    assert set(glob.glob("/dev/shm/ups-pi-*")) == shm_before
+
+
 def test_ota_upload_passes_password_via_env_not_argv():
     text = DEPLOY_OTA.read_text()
     env_line = "OTA_" + "PASSWORD=$OTA_PASS"
@@ -195,10 +272,7 @@ def test_ota_upload_passes_password_via_env_not_argv():
     assert "${sysenv.OTA_PASSWORD}" in ini
 
 
-def test_ota_script_upload_receives_password_env_only(tmp_path):
-    """End-to-end OTA script run with fake pio/curl: the build process must not
-    see OTA_PASSWORD, the upload process gets it via env (not argv), and no
-    credential-bearing temp copy survives."""
+def _make_ota_harness_repo(tmp_path):
     repo = tmp_path / "repo"
     files = [
         "deploy/ota-esp32.sh",
@@ -239,23 +313,12 @@ def test_ota_script_upload_receives_password_env_only(tmp_path):
     (repo / ".env").write_text("".join(f"{k}={v}\n" for k, v in env_values.items()))
     (repo / ".env").chmod(0o600)
 
-    base_env = {
-        "PATH": SAFE_PATH,
-        "HOME": str(tmp_path),
-        "LANG": "C.UTF-8",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_AUTHOR_NAME": "test",
-        "GIT_AUTHOR_EMAIL": "test@example.invalid",
-        "GIT_COMMITTER_NAME": "test",
-        "GIT_COMMITTER_EMAIL": "test@example.invalid",
-    }
-    for cmd in (["git", "init", "-q"], ["git", "add", "."],
-                ["git", "commit", "-q", "-m", "init"]):
-        r = subprocess.run(cmd, cwd=str(repo), env=base_env,
-                           capture_output=True, text=True)
-        assert r.returncode == 0, (cmd, r.stdout, r.stderr)
+    base_env = _git_base_env(tmp_path)
+    _init_git_repo(repo, base_env)
+    return repo, base_env
 
+
+def _install_ota_fakes(tmp_path, incident=False):
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
     log = tmp_path / "pio.log"
@@ -279,6 +342,14 @@ def test_ota_script_upload_receives_password_env_only(tmp_path):
         "exit 0\n"
     )
     pio.chmod(0o755)
+    sd_mains = "true" if incident else "false"
+    state = (
+        '{"fw":"V9.1","mainsUp":true,"wanUp":true,'
+        f'"sdMains":{sd_mains},"sdWAN":false,"sdManual":false,'
+        '"mainsFailSinceMs":0,"wanFailSinceMs":0,'
+        '"wanSuspect":false,"mainsReturnSuspect":false,'
+        '"wakePhase":0,"sdPhase":0,"gpioTestOverride":-1}'
+    )
     curl = fakebin / "curl"
     curl.write_text(
         "#!/bin/sh\n"
@@ -286,16 +357,21 @@ def test_ota_script_upload_receives_password_env_only(tmp_path):
         "while [ $# -gt 0 ]; do\n"
         "  if [ \"$1\" = -o ]; then out=\"$2\"; shift 2; else shift; fi\n"
         "done\n"
-        "printf '%s\\n' '{\"fw\":\"V9.1\",\"mainsUp\":true,\"wanUp\":true,"
-        "\"sdMains\":false,\"sdWAN\":false,\"sdManual\":false,"
-        "\"mainsFailSinceMs\":0,\"wanFailSinceMs\":0,"
-        "\"wanSuspect\":false,\"mainsReturnSuspect\":false,"
-        "\"wakePhase\":0,\"sdPhase\":0,\"gpioTestOverride\":-1}' > \"$out\"\n"
+        f"printf '%s\\n' '{state}' > \"$out\"\n"
     )
     curl.chmod(0o755)
     slp = fakebin / "sleep"
     slp.write_text("#!/bin/sh\nexit 0\n")
     slp.chmod(0o755)
+    return fakebin, log
+
+
+def test_ota_script_upload_receives_password_env_only(tmp_path):
+    """End-to-end OTA script run with fake pio/curl: the build process must not
+    see OTA_PASSWORD, the upload process gets it via env (not argv), and no
+    credential-bearing temp copy survives."""
+    repo, base_env = _make_ota_harness_repo(tmp_path)
+    fakebin, log = _install_ota_fakes(tmp_path)
 
     env = dict(base_env)
     env["PATH"] = f"{fakebin}:{SAFE_PATH}"
@@ -311,5 +387,28 @@ def test_ota_script_upload_receives_password_env_only(tmp_path):
     assert any(l.startswith("upload_args=") and "upload" in l for l in lines), lines
     assert all("test-ota-pass" not in l for l in lines), lines
     assert "test-ota-pass" not in r.stdout + r.stderr
+    assert [t for t in _git_tags(repo, base_env) if t.startswith("esp-")], \
+        "successful OTA must create its timestamped tag"
     assert set(glob.glob("/dev/shm/ups-fw-*")) == shm_before, \
         "OTA script left credential-bearing temp copy in /dev/shm"
+
+
+def test_ota_preflight_failure_leaves_no_tag_or_temp(tmp_path):
+    repo, base_env = _make_ota_harness_repo(tmp_path)
+    fakebin, log = _install_ota_fakes(tmp_path, incident=True)
+
+    env = dict(base_env)
+    env["PATH"] = f"{fakebin}:{SAFE_PATH}"
+    env["HARNESS_LOG"] = str(log)
+    shm_before = set(glob.glob("/dev/shm/ups-fw-*"))
+    r = subprocess.run(["bash", "deploy/ota-esp32.sh"], cwd=str(repo),
+                       env=env, capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "pre-flight FAILED" in r.stdout + r.stderr, r.stdout + r.stderr
+    lines = log.read_text().splitlines()
+    assert any(l.startswith("build_args=") for l in lines), lines
+    assert not any(l.startswith("upload_") for l in lines), lines
+    assert not [t for t in _git_tags(repo, base_env) if t.startswith("esp-")], \
+        "failed preflight must not leave a deploy tag"
+    assert set(glob.glob("/dev/shm/ups-fw-*")) == shm_before, \
+        "failed preflight left credential-bearing temp copy in /dev/shm"
