@@ -183,3 +183,13 @@ def test_deploy_pi_dry_run_with_tricky_fake_env_does_not_execute_or_persist(tmp_
     assert not (repo / "deploy" / "artifacts").exists()
     assert set(glob.glob("/dev/shm/ups-pi-*")) == shm_before, \
         "dry-run left injected credentials in /dev/shm"
+
+
+def test_ota_upload_passes_password_via_env_not_argv():
+    text = DEPLOY_OTA.read_text()
+    env_line = "OTA_" + "PASSWORD=$OTA_PASS"
+    assert env_line + ' pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"' in text
+    assert "--auth" not in text
+    # platformio.ini consumes the same env variable at upload time.
+    ini = (ROOT / "firmware" / "platformio.ini").read_text()
+    assert "${sysenv.OTA_PASSWORD}" in ini

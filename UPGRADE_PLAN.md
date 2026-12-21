@@ -299,11 +299,15 @@ unset ENV_ASSIGNMENTS
 pio run -d "$TMP/firmware"
 curl -sf -m 5 "http://$ESP/state" -o "$TMP/state.json"
 python3 scripts/ota_preflight.py "$TMP/state.json"   # fails closed on bad JSON
-pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
+OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 # Verify after reboot: GET /state fw matches FW_VERSION.
 # NB: firmware.bin embeds WiFi/OTA creds — never archive it locally.
 # Rollback = git checkout <old tag> + re-run this script.
 ```
+
+> OTA upload receives `OTA_PASSWORD` only in the `pio` upload process environment
+> (`firmware/platformio.ini` expands `${sysenv.OTA_PASSWORD}`); the deploy script
+> itself never places the secret on its command line.
 
 ### 7.3 Rollout discipline
 - [x] `python3 scripts/sanitize.py` clean before **every** commit and before any push — placeholders only in git

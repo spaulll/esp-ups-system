@@ -59,9 +59,9 @@ curl -sf -m 5 "http://$ESP/state" -o "$TMP/state.json"
 python3 scripts/ota_preflight.py "$TMP/state.json"
 
 echo "==> 4. OTA push"
-pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
-# fallback: espota.py -i "$ESP" -p 3232 --auth "$OTA_PASS" \
-#   -f "$TMP/firmware/.pio/build/esp32/firmware.bin"
+# platformio.ini expands ${sysenv.OTA_PASSWORD}; expose it only to the
+# upload process as env (keeps the password out of our pio argv).
+OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 
 echo "==> 5. Verify"
 sleep 12
