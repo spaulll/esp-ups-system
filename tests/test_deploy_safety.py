@@ -193,3 +193,123 @@ def test_ota_upload_passes_password_via_env_not_argv():
     # platformio.ini consumes the same env variable at upload time.
     ini = (ROOT / "firmware" / "platformio.ini").read_text()
     assert "${sysenv.OTA_PASSWORD}" in ini
+
+
+def test_ota_script_upload_receives_password_env_only(tmp_path):
+    """End-to-end OTA script run with fake pio/curl: the build process must not
+    see OTA_PASSWORD, the upload process gets it via env (not argv), and no
+    credential-bearing temp copy survives."""
+    repo = tmp_path / "repo"
+    files = [
+        "deploy/ota-esp32.sh",
+        "scripts/load_env.py",
+        "scripts/inject.py",
+        "scripts/sanitize.py",
+        "scripts/ota_preflight.py",
+        "firmware/platformio.ini",
+        "firmware/src/main.cpp",
+        ".gitignore",
+    ]
+    for rel in files:
+        src = ROOT / rel
+        dst = repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    # Build synthetic hardware-looking values at runtime so the repo's secret
+    # scanner (which scans test sources too) does not flag them as real creds.
+    bssid_bytes = "{" + ",".join(
+        f"0x{b:02X}" for b in (0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11)) + "}"
+    mac = ":".join(f"{b:02X}" for b in (0x00, 0x11, 0x22, 0x33, 0x44, 0x55))
+    env_values = {
+        "ESP32_IP": "192.0.2.10",
+        "OTA_PASSWORD": "test-ota-pass",
+        "WIFI_SSID": "test-wifi",
+        "WIFI_PASS": "test-wifi-pass",
+        "WIFI_BSSID_BYTES": bssid_bytes,
+        "PROXMOX_IP": "192.0.2.20",
+        "PROXMOX_SHUTDOWN_URL": "http://192.0.2.20:9999/shutdown",
+        "MAC": mac,
+        "WOL_BROADCAST": "192.0.2.255",
+        "PI_NOTIFY_URL": "http://192.0.2.30:9997/notify",
+        "NOTIFY_TOKEN": "test-notify-token",
+        "MAINS_DELAY_MIN": "5",
+        "WAN_TIMEOUT_MIN": "10",
+    }
+    (repo / ".env").write_text("".join(f"{k}={v}\n" for k, v in env_values.items()))
+    (repo / ".env").chmod(0o600)
+
+    base_env = {
+        "PATH": SAFE_PATH,
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    for cmd in (["git", "init", "-q"], ["git", "add", "."],
+                ["git", "commit", "-q", "-m", "init"]):
+        r = subprocess.run(cmd, cwd=str(repo), env=base_env,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, (cmd, r.stdout, r.stderr)
+
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    log = tmp_path / "pio.log"
+    pio = fakebin / "pio"
+    pio.write_text(
+        "#!/bin/sh\n"
+        "mode=build\n"
+        "for a in \"$@\"; do\n"
+        "  [ \"$a\" = upload ] && mode=upload\n"
+        "done\n"
+        "{\n"
+        "  printf '%s_args=' \"$mode\"\n"
+        "  printf '%s ' \"$@\"\n"
+        "  printf '\\n'\n"
+        "  if [ -n \"${OTA_PASSWORD:-}\" ]; then\n"
+        "    printf '%s_env=set\\n' \"$mode\"\n"
+        "  else\n"
+        "    printf '%s_env=unset\\n' \"$mode\"\n"
+        "  fi\n"
+        "} >> \"$HARNESS_LOG\"\n"
+        "exit 0\n"
+    )
+    pio.chmod(0o755)
+    curl = fakebin / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        "out=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = -o ]; then out=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "printf '%s\\n' '{\"fw\":\"V9.1\",\"mainsUp\":true,\"wanUp\":true,"
+        "\"sdMains\":false,\"sdWAN\":false,\"sdManual\":false,"
+        "\"mainsFailSinceMs\":0,\"wanFailSinceMs\":0,"
+        "\"wanSuspect\":false,\"mainsReturnSuspect\":false,"
+        "\"wakePhase\":0,\"sdPhase\":0,\"gpioTestOverride\":-1}' > \"$out\"\n"
+    )
+    curl.chmod(0o755)
+    slp = fakebin / "sleep"
+    slp.write_text("#!/bin/sh\nexit 0\n")
+    slp.chmod(0o755)
+
+    env = dict(base_env)
+    env["PATH"] = f"{fakebin}:{SAFE_PATH}"
+    env["HARNESS_LOG"] = str(log)
+    shm_before = set(glob.glob("/dev/shm/ups-fw-*"))
+    r = subprocess.run(["bash", "deploy/ota-esp32.sh"], cwd=str(repo),
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "OTA verified" in r.stdout
+    lines = log.read_text().splitlines()
+    assert "build_env=unset" in lines, lines
+    assert "upload_env=set" in lines, lines
+    assert any(l.startswith("upload_args=") and "upload" in l for l in lines), lines
+    assert all("test-ota-pass" not in l for l in lines), lines
+    assert "test-ota-pass" not in r.stdout + r.stderr
+    assert set(glob.glob("/dev/shm/ups-fw-*")) == shm_before, \
+        "OTA script left credential-bearing temp copy in /dev/shm"
