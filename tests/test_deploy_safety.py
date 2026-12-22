@@ -417,7 +417,7 @@ def _install_ota_fakes(tmp_path, incident=False):
     pio.chmod(0o755)
     sd_mains = "true" if incident else "false"
     state = (
-        '{"fw":"V9.1","mainsUp":true,"wanUp":true,'
+        '{"fw":"V10","mainsUp":true,"wanUp":true,'
         f'"sdMains":{sd_mains},"sdWAN":false,"sdManual":false,'
         '"mainsFailSinceMs":0,"wanFailSinceMs":0,'
         '"wanSuspect":false,"mainsReturnSuspect":false,'
