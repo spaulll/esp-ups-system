@@ -8,7 +8,7 @@
 | Fake powercuts | Constant (2% probe failures) | Impossible by design (electrical signal) |
 | Mains → shutdown | 5 min (TG-adjustable) | Same — 5 min default, TG-adjustable 1–720 |
 | Mains restore → wake | WOL + Pi-side verify | **30s settle → WOL → poll Proxmox → re-WOL if not up (initial + max 5 re-sends); 60s real-return proof, adaptive 3-min re-shutdown window, strict 5-min flutter guard** |
-| WAN detection | TCP :53 to 8.8.8.8/1.1.1.1 | Same (network is inherently the signal here) |
+| WAN detection | TCP :53 to 8.8.8.8/1.1.1.1 | TCP :443 to 8.8.8.8/1.1.1.1 (network is inherently the signal here; :53 is often blocked/intercepted) |
 | WAN → shutdown | 10 min | Same default; 60s suspect → Pi double-check/confirm handshake (ESP auto-confirms after 60s Pi silence) |
 | Notifications | Fire-and-forget webhooks | Event ledger (seq) + Pi reconciler → nothing lost, no duplicates |
 | Pi role | Shadow state machine | Thin: reconcile, notify (TG→ntfy), commands |
@@ -121,7 +121,7 @@ ups-system/
 
 ### 1.1 Inputs
 - [x] GPIO input on **GPIO 13 (D13)** (changed from D27 — chosen because 13 is not a boot-strap pin, so optocoupler state at reset can't affect boot mode), `INPUT_PULLUP`, optocoupler pulls LOW when mains present, sampled every 50ms with a **3s stability rule**: 3s stable low = mains down, 3s stable high = mains up; lows shorter than 3s are batched blips
-- [x] WAN check: TCP `8.8.8.8:53` / `1.1.1.1:53` (2s budget per target, any success = up), every 15s; a fresh probe is forced after WiFi reconnect, and WiFi loss makes WAN state invalid/unknown until then
+- [x] WAN check: TCP `8.8.8.8:443` / `1.1.1.1:443` (2s budget per target, any success = up), every 15s; a fresh probe is forced after WiFi reconnect, and WiFi loss makes WAN state invalid/unknown until then
 - [x] No reference to 192.168.0.2 anywhere — the extender is dead to us
 
 ### 1.2 Timers & policy (all persisted in NVS, all TG-adjustable)
@@ -366,7 +366,7 @@ OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 | Mains shutdown delay | 5 min | `/mainsdelay` 1–720 min (`reset` → 5) |
 | Mains real-return proof (pauses countdown) | 60s | no |
 | Adaptive post-wake mains delay | 3 min within 1h of a completed wake, else configured delay | no (derived) |
-| WAN probe interval / per-target timeout | 15s / 2s (`8.8.8.8:53`, `1.1.1.1:53`, any success = up) | no |
+| WAN probe interval / per-target timeout | 15s / 2s (`8.8.8.8:443`, `1.1.1.1:443`, any success = up) | no |
 | WAN suspect window | 60s continuous fail | no |
 | WAN Pi-confirm wait / auto-confirm | Pi probes IP + web; ESP auto-confirms `src=auto` after 60s Pi silence | no |
 | WAN shutdown delay | 10 min | `/wantimeout` 5–120 min (`reset` → 10) |

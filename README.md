@@ -83,7 +83,7 @@ See `UPGRADE_PLAN.md` Appendix B for the complete source-of-truth table.
   pauses the countdown and must stay stable for 60s before cancelling; a short
   dip (<3s) is a blip. Within 1h of a completed wake, the effective re-shutdown
   delay drops to 3 min.
-- **WAN**: TCP DNS probes every 15s (`8.8.8.8:53` / `1.1.1.1:53`, 2s each).
+- **WAN**: TCP egress probes every 15s (`8.8.8.8:443` / `1.1.1.1:443`, 2s each).
   60s continuous failure emits `wan_suspect`; the Pi double-checks its own
   vantage point and confirms only if both probes fail. The countdown (default
   10 min, `/wantimeout` 5–120) starts only on confirmation; ESP auto-confirms

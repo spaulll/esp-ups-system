@@ -19,7 +19,7 @@ const char* WIFI_SSID            = "__WIFI_SSID__";
 const char* WIFI_PASS            = "__WIFI_PASS__";
 const uint8_t MAIN_ROUTER_BSSID[] = __WIFI_BSSID_BYTES__;
 const char* OTA_PASSWORD         = "__OTA_PASSWORD__";
-const char* FW_VERSION           = "V10";
+const char* FW_VERSION           = "V10.1";
 
 const char* PROXMOX_IP           = "__PROXMOX_IP__";
 const char* SHUTDOWN_URL         = "__PROXMOX_SHUTDOWN_URL__";
@@ -38,7 +38,9 @@ const unsigned long WAN_TCP_TIMEOUT  = 2000;
 
 const char* WAN_TARGET_1 = "8.8.8.8";
 const char* WAN_TARGET_2 = "1.1.1.1";
-const int   WAN_PORT     = 53;
+// TCP 443 (not DNS 53): public port 53 is often blocked/intercepted on home
+// networks; a raw TCP connect to 443 needs no DNS and proves internet egress.
+const int   WAN_PORT     = 443;
 
 // ==================== TIMING DEFAULTS ====================
 const unsigned long DEFAULT_MAINS_DELAY_MS = 300000;

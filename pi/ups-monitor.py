@@ -1585,9 +1585,9 @@ def _event_downtime_sec(data):
 
 
 def _wan_probe_ip(timeout=WAN_PROBE_TIMEOUT):
-    """TCP 8.8.8.8:53 — raw IP egress, no DNS involved."""
+    """TCP 8.8.8.8:443 — raw IP egress, no DNS (port 53 is often blocked)."""
     try:
-        socket.create_connection(("8.8.8.8", 53), timeout=timeout).close()
+        socket.create_connection(("8.8.8.8", 443), timeout=timeout).close()
         return True
     except Exception as e:
         log.debug(f"wan ip probe failed: {e}")
