@@ -77,9 +77,12 @@ def test_info_batch_flushes_as_one_summary(pm):
     with pm._notify_lock:
         if pm._info_pending:
             pm._info_pending["notify_at"] = time.time() - 1
-    assert _wait_for(pm, lambda: any("Info Summary" in d[1] for d in pm.delivered)), pm.delivered
+    assert _wait_for(pm, lambda: any("<b>Updates</b>" in d[1] for d in pm.delivered)), pm.delivered
     tg = [d for d in pm.delivered if d[0] == "tg"]
-    assert len(tg) == 1, f"expected exactly one summary, got {pm.delivered}"
+    assert len(tg) == 1, f"expected exactly one digest, got {pm.delivered}"
+    assert "Info Summary" not in tg[0][1]
+    assert "• 🟢 <b>Sensor Online</b> — UPS monitor started (reason: power-on)." in tg[0][1]
+    assert "• ⚡ <b>Power Blip</b> — brief power dip (1 time), recovered on its own." in tg[0][1]
 
 
 def test_power_unstable_taxonomy_exists_and_is_warning(pm):

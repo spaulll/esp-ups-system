@@ -1,7 +1,7 @@
 """Regression: human verify messages (no Trigger noise, no ACK spam).
 
 Covers the 2026-09-10 UX pass:
-  - shutdown_webhook_ok is dropped silently (no Info Summary spam)
+  - shutdown_webhook_ok is dropped silently (no Updates digest spam)
   - pve_verify uses human "Reason:" — never raw "Trigger: <event>"
   - online confirmation carries total mains downtime and hides
     fresh-boot uptime (0m); mature uptime still shown.

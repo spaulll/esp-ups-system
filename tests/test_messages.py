@@ -125,6 +125,16 @@ def test_snapshots_cover_entire_taxonomy(pm):
     assert set(TAXONOMY_SNAPSHOTS) == set(pm.EVENT_TAXONOMY)
 
 
+def test_info_digest_formatters_cover_all_info_events(pm):
+    info_events = {name for name, (klass, _fmt) in pm.EVENT_TAXONOMY.items()
+                   if klass == "info"}
+    missing = info_events - set(pm.INFO_COMPACT)
+    assert not missing, f"info events missing compact digest wording: {missing}"
+    for event in info_events:
+        line = pm.INFO_COMPACT[event]({})
+        assert line and "\n" not in line, (event, line)
+
+
 @pytest.mark.parametrize("event", sorted(TAXONOMY_SNAPSHOTS))
 def test_taxonomy_class_and_message_snapshots(pm, event):
     expected_class, cases = TAXONOMY_SNAPSHOTS[event]

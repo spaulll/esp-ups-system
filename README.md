@@ -123,8 +123,9 @@ Available after typing `/` in the bot chat:
 | `/history` | Recent outages newest first; multi-day end timestamps include the date |
 
 Telegram message semantics: critical/warning events send immediately, info
-events coalesce for 90s; Telegram failure falls back to ntfy tagged
-`[TG FAILED]`. PVE-verified "Confirmed Online/Offline" is the single online/offline
+events coalesce for 90s — one info event arrives as its normal message, while
+2+ become a compact `ℹ️ Updates` bullet digest; Telegram failure falls back to
+ntfy tagged `[TG FAILED]`. PVE-verified "Confirmed Online/Offline" is the single online/offline
 voice (`shutdown_webhook_ok` and `online_confirmed` are not notified directly;
 WAN suspect/cleared are log/handshake-only). Delay changes edit their pending
 message; a newer request marks the older one superseded; unconfirmed requests

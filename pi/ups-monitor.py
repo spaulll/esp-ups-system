@@ -1186,6 +1186,66 @@ def _parse_gpio_test(data):
         return str(data)
 
 
+def _fmt_webhook_failed_compact(data):
+    n = _parse_webhook_attempt(data)
+    if n is None:
+        body = "server didn't answer, retrying"
+    elif n >= MAX_WEBHOOK_RETRY:
+        body = (f"server didn't answer on attempt {n} of {MAX_WEBHOOK_RETRY},"
+                " giving up")
+    else:
+        body = (f"server didn't answer on attempt {n} of {MAX_WEBHOOK_RETRY},"
+                " retrying")
+    return f"⚠️ <b>Shutdown Not Acknowledged</b> — {body}."
+
+
+# Compact one-line wording used when several info events are batched into an
+# Updates digest. Single events keep their normal full card (see _notify_worker).
+INFO_COMPACT = {
+    "esp_booted": lambda d: "🟢 <b>Sensor Online</b> — UPS monitor started"
+        + (f" (reason: {_plain_reset(d.get('data'))})" if d.get('data') else "") + ".",
+    "mains_blip": lambda d: "⚡ <b>Power Blip</b> — brief power dip"
+        + (f" ({_parse_blip(d.get('data'))})" if d.get('data') else "")
+        + ", recovered on its own.",
+    "shutdown_webhook_ok": lambda d: "✅ Shutdown request accepted by the server.",
+    "shutdown_webhook_failed": lambda d: _fmt_webhook_failed_compact(d.get('data')),
+    "shutdown_complete": lambda d: "🔄 <b>Shutdown In Progress</b> — server acknowledged"
+        " shutdown; confirmation follows when it's offline.",
+    "manual_on": lambda d: "✅ <b>Manual Wake</b> — wake requested; waiting for power"
+        " to settle before sending the signal.",
+    "gpio_test": lambda d: "🧪 <b>Bench Test</b> — mains input: "
+        + (_parse_gpio_test(d.get('data')) if d.get('data') else "value set") + ".",
+    "mains_delay_set": lambda d: "⏱️ <b>Power Delay</b> — auto-shutdown after "
+        + (_parse_mins(d.get('data')) if d.get('data') else "the new delay") + ".",
+    "wan_timeout_set": lambda d: "⏱️ <b>Internet Delay</b> — auto-shutdown after "
+        + (_parse_mins(d.get('data')) if d.get('data') else "the new delay")
+        + " without internet.",
+}
+
+
+def _compact_info_text(text):
+    """Fallback: flatten any info message to one safe digest line."""
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines:
+        return str(text).strip()
+    if len(lines) == 1:
+        return lines[0]
+    title, body = lines[0], " ".join(lines[1:])
+    sep = " — " if "<b>" in title else " "
+    return f"{title}{sep}{body}"
+
+
+def _info_compact(event, data, text):
+    """Compact one-line digest text for an info event, with safe fallback."""
+    fmt = INFO_COMPACT.get(event)
+    if fmt is not None:
+        try:
+            return fmt(data or {})
+        except Exception:
+            log.exception(f"compact info formatter failed for {event}")
+    return _compact_info_text(text)
+
+
 def _wan_shutdown_in():
     """Remaining WAN countdown for the confirmed-down alert ("~10 minutes").
 
@@ -1233,10 +1293,13 @@ def _schedule_offline_verify(label):
     pve_verify(expect_up=False, label=label)
 
 # ===================== NOTIFICATION ENGINE =====================
-def notify_event(event, klass, text):
+def notify_event(event, klass, text, compact=None):
     """Queue a notification. critical/warning -> immediate; info -> coalesce."""
+    if compact is None:
+        compact = _compact_info_text(text)
     with _notify_lock:
-        _notify_queue.append({"event": event, "class": klass, "text": text})
+        _notify_queue.append({"event": event, "class": klass, "text": text,
+                              "compact": compact})
     _notify_worker_wake()
 
 _wake_event = threading.Event()
@@ -1422,13 +1485,20 @@ def _truncate_tg(text, limit=4000):
         result = "".join(out) + closers
     return result
 
-def _ntfy_send(text, urgent=False, tg_failed=False):
+def _ntfy_parts(text):
+    """Split message HTML into ntfy title + body lines (after HTML stripping)."""
     body = _strip_html(text)
     if len(body) > 4000:
         body = body[:4000] + "\n… [truncated]"
     lines = [l.strip() for l in body.splitlines() if l.strip()]
     title = lines[0] if lines else "UPS Notification"
-    payload = ("\n".join(lines[1:]) or title).encode()
+    payload = "\n".join(lines[1:]) or title
+    return title, payload
+
+
+def _ntfy_send(text, urgent=False, tg_failed=False):
+    title, payload_text = _ntfy_parts(text)
+    payload = payload_text.encode()
     priority, tag = ("urgent", "rotating_light") if urgent else ("default", "information_source")
     safe_title = re.sub(r"[^\x20-\x7e]", "", title).strip() or "UPS Notification"
     if tg_failed:
@@ -1475,7 +1545,7 @@ def _notify_worker():
             if item["class"] in ("critical", "warning"):
                 _deliver(text, urgent=(item["class"] == "critical"))
             else:
-                _handle_info(text)
+                _handle_info(text, item.get("compact"))
         # info coalescer: flush batch once its 90s window expires
         now = time.time()
         with _notify_lock:
@@ -1486,17 +1556,28 @@ def _notify_worker():
                 pending = None
         if pending:
             msgs = pending["events"]
-            summary = "🗂 <b>Info Summary</b>\n\n" + "\n".join(f"• {m}" for m in msgs)
-            _deliver(summary, urgent=False)
+            if len(msgs) == 1:
+                # One info event is just a normal message — no digest wrapper.
+                msg = msgs[0]
+            else:
+                compacts = pending.get("compacts") or [
+                    _compact_info_text(m) for m in msgs]
+                msg = (f"ℹ️ <b>Updates</b> · {time.strftime('%H:%M')}\n\n"
+                       + "\n".join(f"• {m}" for m in compacts))
+            _deliver(msg, urgent=False)
 
-def _handle_info(text):
+def _handle_info(text, compact=None):
     global _info_pending
+    if compact is None:
+        compact = _compact_info_text(text)
     now = time.time()
     with _notify_lock:
         if _info_pending is None:
-            _info_pending = {"events": [text], "since": now, "notify_at": now + INFO_COALESCE_SEC}
+            _info_pending = {"events": [text], "compacts": [compact],
+                             "since": now, "notify_at": now + INFO_COALESCE_SEC}
         else:
             _info_pending["events"].append(text)
+            _info_pending.setdefault("compacts", []).append(compact)
 
 # ===================== RECONCILER =====================
 _reconcile_lock = threading.Lock()
@@ -1788,7 +1869,9 @@ def process_event(evt, seq, data):
         _bump_counter("blips", _parse_blip_count(data))
     elif evt in ("shutdown_mains_start", "shutdown_wan_start", "shutdown_manual_start"):
         _bump_counter("shutdowns")
-    notify_event(evt, klass, fmt(data))
+    text = fmt(data)
+    notify_event(evt, klass, text,
+                 compact=(_info_compact(evt, data, text) if klass == "info" else None))
     if evt in VERIFY_OFFLINE:
         _schedule_offline_verify(evt)
     elif evt == "shutdown_retry":
@@ -1836,7 +1919,8 @@ def _reconcile_once():
             _maybe_adopt_wan_confirmed_from_state(state)
             if announced:
                 notify_event("sensor_back", "info",
-                             "🟢 <b>Sensor Back</b>\n\nESP32 reachable again — monitoring resumed.")
+                             "🟢 <b>Sensor Back</b>\n\nESP32 reachable again — monitoring resumed.",
+                             compact="🟢 <b>Sensor Back</b> — ESP32 reachable again, monitoring resumed.")
             # First-ever run (or corrupt/empty seq file): seed from the
             # ESP's current seq so we never replay ring buffer history as
             # fresh alerts. A valid on-disk seq (even 0) means seeded.
