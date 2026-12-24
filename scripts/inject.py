@@ -13,13 +13,16 @@ Usage:
       python3 scripts/inject.py pi/ups-monitor.py > /dev/shm/out.py)
   python3 scripts/inject.py /dev/shm/fw/src/main.cpp --inplace
 
-Exits non-zero if any placeholder has no matching env var.
+Exits non-zero if any placeholder has no (non-empty, for required keys)
+matching env var, or a value that is unsafe inside a string literal.
 """
 import os
 import re
 import sys
 
 TOKEN_RX = re.compile(r"__([A-Z0-9_]+)__(?!_)")  # won't match ___X___ oddities
+# Keys whose empty value is a valid configuration (feature disabled).
+OPTIONAL_EMPTY = {"TG_OWNER_ID", "TG_PROXY"}
 
 
 def fill(text):
@@ -40,10 +43,24 @@ def main():
 
     # Check placeholders against the source, not the substituted output: a
     # legitimate env value may itself contain a token-shaped substring.
-    missing = sorted({name for name in TOKEN_RX.findall(text)
-                      if name not in os.environ})
+    names = set(TOKEN_RX.findall(text))
+    # An empty value is as bad as a missing one (empty NOTIFY_TOKEN = open
+    # webhook, empty WIFI_PASS = firmware that never rejoins WiFi), except
+    # for keys that are optional by design.
+    missing = sorted(n for n in names
+                     if os.environ.get(n, "") == "" and n not in OPTIONAL_EMPTY)
     if missing:
         print("UNFILLED PLACEHOLDERS: " + ", ".join(missing), file=sys.stderr)
+        return 1
+    # Every placeholder sits inside a "..." string literal (C and Python):
+    # a quote, backslash or control char would break the build or silently
+    # change the value through escape processing.
+    unsafe = sorted(n for n in names
+                    if any(c in '"\\' or ord(c) < 32 or ord(c) == 127
+                           for c in os.environ.get(n, "")))
+    if unsafe:
+        print("UNSAFE VALUE (contains quote, backslash or control char): "
+              + ", ".join(unsafe), file=sys.stderr)
         return 1
 
     out = fill(text)

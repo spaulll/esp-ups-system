@@ -85,3 +85,9 @@ def test_ota_script_uses_preflight_helper():
     text = (ROOT / "deploy" / "ota-esp32.sh").read_text()
     assert "scripts/ota_preflight.py" in text
     assert "assert not (d[" not in text
+
+
+def test_non_ups_json_fails_closed(tmp_path):
+    for bogus in ({}, {"error": "busy"}, {"fw": "V1"}, {"mainsUp": True}):
+        code, out, _ = _run(tmp_path, bogus)
+        assert code == 1 and "does not look like UPS firmware" in out, (bogus, out)

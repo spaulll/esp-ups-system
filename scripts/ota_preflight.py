@@ -19,6 +19,10 @@ FLAG_FIELDS = ("sdMains", "sdWAN", "sdManual")
 ZERO_MS_FIELDS = ("mainsFailSinceMs", "wanFailSinceMs")
 FALSE_FIELDS = ("wanSuspect", "mainsReturnSuspect")
 PHASE_FIELDS = ("wakePhase", "sdPhase")
+# Minimum a v1 /state must carry for the limited check to mean anything. An
+# empty object, an error body, or another device answering on the ESP's IP
+# (DHCP change) must fail closed, not pass as "v1 detected".
+UPS_MARKERS = ("mainsUp", "sdMains", "sdWAN", "sdManual", "mainsFailSinceMs")
 
 
 def _is_clear_bool(value):
@@ -78,6 +82,9 @@ def evaluate(state):
         lines = ["OTA pre-flight FAILED — ESP32 is not idle:"]
         lines.extend(f"  - {p}" for p in problems)
         return False, lines
+    if not isinstance(state.get("fw"), str) or not any(k in state for k in UPS_MARKERS):
+        return False, ["OTA pre-flight FAILED: /state does not look like UPS firmware "
+                       "(no fw / mains / flag fields)"]
     missing = [k for k in REQUIRED_V2 if k not in state]
     return True, [
         "v1 firmware detected — pre-flight limited "

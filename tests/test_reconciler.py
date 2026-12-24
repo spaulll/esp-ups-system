@@ -134,15 +134,18 @@ def test_bad_event_does_not_kill_reconciler(pm, wait_for):
     assert pm._last_seq == 2
 
 
-def test_esp_seq_reset_resyncs_without_going_deaf(pm):
+def test_esp_seq_reset_resyncs_without_going_deaf(pm, wait_for):
     """If the ESP's NVS is wiped, its seq restarts below the Pi's mark.
-    The Pi must adopt it so /events?since= keeps delivering events."""
-    stub_esp(pm, state={"mainsUp": True, "wanUp": True, "seq": 5}, events=[])
+    The Pi must resync AND process the post-reset ring (seq 1..N), not skip
+    it by jumping straight to the ESP's current seq."""
+    stub_esp(pm, state={"mainsUp": False, "wanUp": True, "seq": 2},
+             events=[{"seq": 1, "event": "esp_booted", "data": "reset=poweron"},
+                     {"seq": 2, "event": "mains_down", "data": "mins=5"}])
     pm._last_seq = 100
     pm.reconcile_once()
-    assert pm._last_seq == 5, f"must resync to ESP seq: {pm._last_seq}"
-    # and the resync is persisted
-    assert pm._load_json(pm.SEQ_FILE, {}) == {"seq": 5}
+    assert pm._last_seq == 2, f"must resync and replay: {pm._last_seq}"
+    assert pm._load_json(pm.SEQ_FILE, {}) == {"seq": 2}
+    assert wait_for(lambda: any("Power" in d[1] for d in pm.delivered)), pm.delivered
 
 
 def test_unexpected_reconcile_error_does_not_raise(pm):

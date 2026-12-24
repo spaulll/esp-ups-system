@@ -39,11 +39,11 @@ Wall mains ──→ 5V USB adapter ──→ PC817 optocoupler ──→ ESP32 
 | Area | Status |
 |---|---|
 | Firmware v2 (GPIO D13, V9 stability rules, event ledger, WOL/shutdown) | ✅ Implemented — RAM PlatformIO build clean |
-| Pi control plane (reconciler, Telegram/ntfy, PVE verification) | ✅ Implemented — 368 pytest green |
+| Pi control plane (reconciler, Telegram/ntfy, PVE verification) | ✅ Implemented — 409 pytest green |
 | Optocoupler hardware bring-up | ✅ Wired, verified — 20/20 matrix passed |
 | Production hardening (Phases 0–3) | ✅ Implemented and committed |
 | Documentation + automated verification (Phase 4) | ✅ Docs synced, automated checks green |
-| Manual bench checklist / live rollout | ⏸ Operator-gated — no live deploy or OTA performed |
+| Live rollout | ✅ Running in production; every deploy/OTA is operator-gated (explicit approval) |
 
 ## Repository layout
 

@@ -114,10 +114,32 @@ def test_new_mains_outage_after_open_wan_entry_starts_fresh(pm, wait_for):
                                 for d in pm.delivered if d[0] == "tg")), pm.delivered
     pm.process_event("mains_down", 5, {"event": "mains_down", "data": "mins=5"})
     hist = pm._load_history()
-    assert len(hist) == 2, f"expected wan closed + fresh mains entry: {hist}"
+    assert len(hist) == 2, f"expected wan entry + fresh mains entry: {hist}"
     assert hist[-1]["cause"] == "mains", hist
-    assert hist[0]["end"] is not None, "wan entry must be closed before new cause"
+    assert hist[0]["end"] is None, "WAN is still down: its entry stays open"
     assert hist[-1]["start"] >= hist[0]["start"], hist
+
+
+def test_power_cut_that_also_drops_wan_keeps_one_entry_per_cause(pm, wait_for):
+    """mains_down -> wan_down -> shutdown_mains_start must not turn into
+    'power 0s, internet 0s, power ongoing'."""
+    pm._wan_probe_ip = lambda timeout=5: False
+    pm._wan_probe_web = lambda timeout=5: False
+    pm._esp_command = lambda d: True
+    pm._esp32_state = {"wanTimeoutMs": 600000}
+    pm.process_event("mains_down", 1, {"event": "mains_down", "data": "mins=5"})
+    first_start = pm._load_history()[0]["start"]
+    pm.process_event("wan_suspect", 2, {"event": "wan_suspect"})
+    pm.process_event("wan_down", 3, {"event": "wan_down", "data": "src=pi"})
+    pm.process_event("shutdown_mains_start", 4, {"event": "shutdown_mains_start"})
+    hist = pm._load_history()
+    assert [h["cause"] for h in hist] == ["mains", "wan"], hist
+    assert all(h["end"] is None for h in hist), hist
+    assert hist[0]["start"] == first_start and hist[0]["shutdown"], hist
+    pm.process_event("wan_restored", 5, {"event": "wan_restored", "data": "downtimeMs=300000"})
+    hist = pm._load_history()
+    assert hist[1]["end"] is not None and hist[1]["downtime_sec"] == 300, hist
+    assert hist[0]["end"] is None, "power is still out"
 
 
 def test_history_multiday_end_timestamp_includes_date(pm):

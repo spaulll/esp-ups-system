@@ -18,6 +18,12 @@ LOAD_ENV = ROOT / "scripts" / "load_env.py"
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
+def _fw_version():
+    import re
+    text = (ROOT / "firmware" / "src" / "main.cpp").read_text()
+    return re.search(r'FW_VERSION\s*=\s*"([^"]+)"', text).group(1)
+
+
 def _load_env_module():
     spec = importlib.util.spec_from_file_location("load_env_test", LOAD_ENV)
     mod = importlib.util.module_from_spec(spec)
@@ -417,7 +423,7 @@ def _install_ota_fakes(tmp_path, incident=False):
     pio.chmod(0o755)
     sd_mains = "true" if incident else "false"
     state = (
-        '{"fw":"V10.1","mainsUp":true,"wanUp":true,'
+        '{"fw":"' + _fw_version() + '","espUptimeMs":15000,"mainsUp":true,"wanUp":true,'
         f'"sdMains":{sd_mains},"sdWAN":false,"sdManual":false,'
         '"mainsFailSinceMs":0,"wanFailSinceMs":0,'
         '"wanSuspect":false,"mainsReturnSuspect":false,'

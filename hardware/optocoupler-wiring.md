@@ -25,8 +25,8 @@
 
 - Mains is sensed **electrically on GPIO 13 only** — never via network
   reachability (v1's TCP probe was the fake-powercut root cause).
-- Optocoupler pulls LOW = mains present; firmware 500ms debounce + **3s
-  stability rule** absorbs adapter sag on short blips (<3s dips count as
+- Optocoupler pulls LOW = mains present; firmware samples every 50ms and applies a **3s
+  stability rule** that absorbs adapter sag on short blips (<3s dips count as
   `blip`, logged, no countdown).
 - Unused channel 2 stays disconnected — do not parallel it with channel 1.
 

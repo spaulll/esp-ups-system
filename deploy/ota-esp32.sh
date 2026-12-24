@@ -7,6 +7,7 @@
 # archived on this machine. Rollback = git checkout <old tag> + re-run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ "$#" -ne 0 ]; then echo "usage: $0   (takes no arguments)" >&2; exit 2; fi
 
 [ -f .env ] || { echo ".env missing — cp .env.example .env"; exit 1; }
 ENV_ASSIGNMENTS=$(python3 scripts/load_env.py .env) || {
@@ -61,14 +62,25 @@ echo "==> 4. OTA push"
 OTA_PASSWORD=$OTA_PASS pio run -d "$TMP/firmware" -t upload --upload-port "$ESP"
 
 echo "==> 5. Verify"
-sleep 12
-curl -sf -m 8 "http://$ESP/state" -o "$TMP/state2.json"
-GOT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["fw"])' "$TMP/state2.json")
+# Retry for ~60s: WiFi rejoin after the OTA reboot can take a while. The
+# uptime check proves a reboot really happened (a not-bumped FW_VERSION on
+# the old image must not pass as "verified").
+GOT=""
+for _ in $(seq 1 12); do
+    sleep 5
+    if curl -sf -m 8 "http://$ESP/state" -o "$TMP/state2.json"; then
+        GOT=$(python3 -c 'import json,sys
+s=json.load(open(sys.argv[1]))
+up=s.get("espUptimeMs")
+print(s.get("fw","?") if isinstance(up,int) and up < 180000 else "no-reboot")' "$TMP/state2.json" 2>/dev/null || echo "?")
+        [ "$GOT" = "$FW" ] && break
+    fi
+done
 if [ "$GOT" = "$FW" ]; then
     TAG="esp-$(date +%Y%m%d-%H%M%S)"
     git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git tag "$TAG"
     echo "tagged $TAG"
     echo "OTA verified"
 else
-    echo "MISMATCH (got $GOT)"; exit 1
+    echo "MISMATCH (got ${GOT:-no answer})"; exit 1
 fi

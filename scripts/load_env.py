@@ -20,10 +20,18 @@ import sys
 LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
 
-def _strip_inline_comment(text):
-    """Strip an unquoted ` #...` comment; keep `#` inside values like abc#1."""
+def _strip_inline_comment(text, start_is_value=False):
+    """Strip an unquoted ` #...` comment; keep `#` inside values like abc#1.
+
+    start_is_value: the value began right after `=` (KEY=#abc), so a `#`
+    at position 0 is part of the value, not a comment.
+    """
     for i, ch in enumerate(text):
-        if ch == "#" and (i == 0 or text[i - 1].isspace()):
+        if ch != "#":
+            continue
+        if i == 0 and not start_is_value:
+            return ""
+        if i > 0 and text[i - 1].isspace():
             return text[:i]
     return text
 
@@ -58,13 +66,14 @@ def _parse_value(raw):
         return ""
     if s[0] in ('"', "'"):
         parsed = _parse_quoted(s, s[0])
-        if parsed is not None:
-            value, tail = parsed
-            tail_nows = tail.lstrip()
-            if tail_nows == "" or tail_nows.startswith("#"):
-                return value
-        # Unbalanced leading quote: treat literally (never execute/corrupt).
-    value = _strip_inline_comment(s).rstrip()
+        if parsed is None:
+            raise ValueError("unterminated quoted value")
+        value, tail = parsed
+        tail_nows = tail.lstrip()
+        if tail_nows == "" or (tail_nows.startswith("#") and tail[:1].isspace()):
+            return value
+        raise ValueError("unexpected text after closing quote")
+    value = _strip_inline_comment(s, start_is_value=(s == raw)).rstrip()
     return value
 
 
@@ -80,7 +89,11 @@ def parse_env(text):
         m = LINE_RE.match(line)
         if not m:
             raise ValueError(f"malformed .env line {lineno}")
-        values[m.group(1)] = _parse_value(m.group(2))
+        try:
+            values[m.group(1)] = _parse_value(m.group(2))
+        except ValueError as e:
+            # Name the key/line only — never echo the (secret) value.
+            raise ValueError(f"line {lineno} ({m.group(1)}): {e}") from None
     return values
 
 

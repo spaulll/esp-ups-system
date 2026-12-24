@@ -88,13 +88,15 @@ ups-system/
 | WAN restore | Fresh valid up held 30s for restore/wake; Pi drops sub-60s `wan_restored` silently (no alert/history). |
 | WiFi down during countdown | Mains countdown runs independently; confirmed WAN elapsed time continues, but no WAN decision until a fresh post-reconnect probe. Mains shutdown with WiFi down does not latch `sdWAN` from stale cache. |
 | `/off` (manual) while mains down | `manualOffWhileMainsDown=1` → auto-restore allowed on mains return |
-| `/off` (manual) normally | `sdManual=1` → never auto-restores; `/on` required |
-| `/on` while countdown running | `manualOverride=1` → suspends auto-shutdown until both mains and WAN are up again |
+| `/off` (manual) normally | `sdManual=1` → never auto-restores; `/on` required. Also applies to `/off` while flags are already set (retry path latches `sdManual`, cancels any running wake) |
+| `/on` while countdown running | `manualOverride=1` → suspends auto-shutdown until both mains and WAN are up again (after `mains_restored`/`wan_restored`, not a candidate return still inside the 60s proof) |
 | `/on` while shutdown flags set | Cancels flags and starts wake (`manual_on`); if a wake is settling/polling, reports already waking |
 | GPIO low <3s (blip) | Batched as `mains_blip` data `Nx`, Pi adds N to daily counter; no countdown |
 | Power flapping during wake wait | >2 mains flips → strict mode (5 min continuous mains, 30 min flap memory); mains down >10s during strict wait aborts with `wake_aborted` and no WOL; `power_unstable` once after 1h stuck waiting |
 | ESP32 reboot with flags/countdown | NVS restores flags/delays/seq/countdown remainders; boot with flags waits for liveness: node up adopts reality + clears flags (`online_confirmed`), node down holds flags with no background webhook retries |
 | WiFi down while node healthy | `/state` unavailable; Pi marks sensor blind (no fake alerts — GPIO isn't polled over network) |
+| Wake right after an ACKed shutdown (mains back during the drain, `/off`→`/on`) | Within 15 min of the webhook ACK, the wake holds WOL until 2 consecutive liveness checks fail (node really off); still alive after 15 min → it never went down, `online_confirmed`. Prevents a false online confirmation from a node that is still stopping guests |
+| Mains fails again during the classic 30s settle (auto wake) | WOL held; settle restarts once mains is back. WOL and re-WOL counting also pause while WiFi is down, and no auto-wake starts before the boot re-arm probe |
 | Proxmox already off at shutdown time | Webhook fails → retry ×6 → `webhook_gave_up`, flag stays set, wake logic still armed; `/off` again emits `shutdown_retry` and restarts offline verification |
 
 ---

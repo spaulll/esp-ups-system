@@ -12,6 +12,7 @@ Self-contained: deploy-pi.sh injects creds into the pushed copy at deploy
 time. The Pi has no .env and no EnvironmentFile — creds are embedded here.
 """
 import errno
+import hmac
 import html
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import re
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import urllib.request
@@ -78,6 +80,10 @@ HISTORY_MAX  = 10
 # outages (DNS hiccups, single-poll blips). Dropped silently — never notified,
 # never recorded in /history.
 WAN_ALERT_MIN_SEC = 60
+# Send/edit/delete must not reuse the 35s long-poll timeout: with Telegram
+# blackholed, a few queued alerts would starve the notify heartbeat and get
+# the service watchdog-restarted (losing the RAM queue).
+TG_SEND_TIMEOUT = 10
 # A Pi-probed WAN confirm is pending until the ESP confirms via a wan_down
 # event or /state's confirmed field; bounded so a lost confirm cannot wedge.
 WAN_CONFIRM_PENDING_TTL = 120
@@ -199,14 +205,27 @@ def _load_json(path, default):
         return default
 
 def _save_json(path, data):
+    # Unique temp file per write: several threads persist the same files
+    # (history, live ids), and a shared "<path>.tmp" could interleave bytes.
+    tmp = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
+        d = os.path.dirname(path)
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=os.path.basename(path) + ".", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
             json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        tmp = None
     except Exception as e:
         log.warning(f"failed to persist {path}: {e}")
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _persist_pending_conf_locked():
@@ -792,65 +811,92 @@ def _save_history(entries):
     _save_json(HISTORY_FILE, entries[-HISTORY_MAX:])
 
 
+HISTORY_STALE_SEC = 24 * 3600
+
+
+def _open_index(entries, cause):
+    """Index of the newest open entry for cause (None-cause entries match)."""
+    for i in range(len(entries) - 1, -1, -1):
+        e = entries[i]
+        if e.get("end") is None and e.get("cause") in (cause, None):
+            return i
+    return None
+
+
+def _close_entry(entry, span, now):
+    entry["end"] = now
+    if span is not None:
+        entry["downtime_sec"] = span
+    else:
+        try:
+            entry["downtime_sec"] = int(now - float(entry["start"]))
+        except Exception:
+            entry["downtime_sec"] = None
+
+
 def _history_open(cause, shutdown=False):
-    """Open an outage entry, or fold into the already-open one.
+    """Open an outage entry for cause, or fold into its already-open one.
 
     A mains outage followed by its shutdown is ONE outage — the shutdown
     only flips the flag, it never starts a second entry.
-    An open entry of a DIFFERENT cause (e.g. a stale WAN outage) is closed
-    first so it never swallows the new outage's start time.
+    Each cause has its own entry and causes may overlap (a power cut that
+    also takes the ISP's ONT down): opening one cause never closes another
+    that is still out, and never borrows its start time. A same-cause entry
+    left open >24h (missed restore) is closed as stale and a fresh one opens.
     """
     entries = _load_history()
-    if entries and entries[-1].get("end") is None:
-        last_cause = entries[-1].get("cause")
-        if not last_cause:
-            entries[-1]["cause"] = cause
-            entries[-1]["shutdown"] = bool(entries[-1].get("shutdown") or shutdown)
-        elif last_cause == cause:
-            entries[-1]["shutdown"] = bool(entries[-1].get("shutdown") or shutdown)
-        else:
-            _history_close()
-            entries = _load_history()
-            entries.append({"start": time.time(), "end": None, "cause": cause,
-                            "shutdown": bool(shutdown), "downtime_sec": None})
-    else:
-        entries.append({"start": time.time(), "end": None, "cause": cause,
-                        "shutdown": bool(shutdown), "downtime_sec": None})
+    now = time.time()
+    i = _open_index(entries, cause)
+    if i is not None:
+        e = entries[i]
+        try:
+            age = now - float(e["start"])
+        except Exception:
+            age = None
+        if age is not None and 0 <= age < HISTORY_STALE_SEC:
+            e["cause"] = cause
+            e["shutdown"] = bool(e.get("shutdown") or shutdown)
+            _save_history(entries)
+            return
+        _close_entry(e, None, now)
+    entries.append({"start": now, "end": None, "cause": cause,
+                    "shutdown": bool(shutdown), "downtime_sec": None})
     _save_history(entries)
 
 
 def _history_close(downtime_sec=None, min_sec=0, cause=None):
-    """Close the open outage entry, if any.
+    """Close open outage entries.
 
+    With cause, only that cause's open entry ends — a restore of one kind
+    never closes or pops an unrelated outage. Without cause (the server is
+    confirmed back online) every open entry ends; downtime_sec then applies
+    to the newest one only.
     min_sec drops short flaps entirely (no entry left behind): used for WAN
     so a 14s TCP hiccup never becomes a /history line. Mains keeps min 0 —
     every confirmed mains cut is worth recording.
-    When cause is given, only an open entry of that cause is touched; a
-    restore/flap of one kind must never close or pop an unrelated outage.
     Unknown span stays honest.
     """
     entries = _load_history()
-    if entries and entries[-1].get("end") is None:
-        if cause is not None and entries[-1].get("cause") != cause:
-            return
-        try:
-            span = int(downtime_sec) if downtime_sec is not None else None
-        except Exception:
-            span = None
-        if span is not None and span < min_sec:
-            entries.pop()
-            _save_history(entries)
-            return
-        now = time.time()
-        entries[-1]["end"] = now
-        if span is not None:
-            entries[-1]["downtime_sec"] = span
-        else:
-            try:
-                entries[-1]["downtime_sec"] = int(now - float(entries[-1]["start"]))
-            except Exception:
-                entries[-1]["downtime_sec"] = None
+    try:
+        span = int(downtime_sec) if downtime_sec is not None else None
+    except Exception:
+        span = None
+    if cause is not None:
+        idx = _open_index(entries, cause)
+        targets = [idx] if idx is not None and entries[idx].get("cause") == cause else []
+    else:
+        targets = [i for i, e in enumerate(entries) if e.get("end") is None]
+    if not targets:
+        return
+    newest = targets[-1]
+    if span is not None and span < min_sec:
+        del entries[newest]
         _save_history(entries)
+        return
+    now = time.time()
+    for i in targets:
+        _close_entry(entries[i], span if i == newest else None, now)
+    _save_history(entries)
 
 def _consume_outage_line():
     """Total mains downtime for the online message, once. Empty if unknown.
@@ -1319,7 +1365,7 @@ def _tg_send(text):
     data = json.dumps({"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"}).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _tg_opener().open(req, timeout=TG_POLL_TIMEOUT + 5) as r:
+        with _tg_opener().open(req, timeout=TG_SEND_TIMEOUT) as r:
             return json.loads(r.read().decode()).get("ok", False)
     except Exception as e:
         log.warning(f"telegram send failed: {e}")
@@ -1333,7 +1379,7 @@ def _tg_send_msg(text):
     data = json.dumps({"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"}).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _tg_opener().open(req, timeout=TG_POLL_TIMEOUT + 5) as r:
+        with _tg_opener().open(req, timeout=TG_SEND_TIMEOUT) as r:
             res = json.loads(r.read().decode())
             if res.get("ok"):
                 return res.get("result", {}).get("message_id")
@@ -1352,7 +1398,7 @@ def _tg_edit_msg(message_id, text):
     }).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _tg_opener().open(req, timeout=TG_POLL_TIMEOUT + 5) as r:
+        with _tg_opener().open(req, timeout=TG_SEND_TIMEOUT) as r:
             return json.loads(r.read().decode()).get("ok", False)
     except Exception as e:
         log.warning(f"telegram edit failed: {e}")
@@ -1365,7 +1411,7 @@ def _tg_del_msg(message_id):
     data = json.dumps({"chat_id": TG_CHAT_ID, "message_id": message_id}).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _tg_opener().open(req, timeout=TG_POLL_TIMEOUT + 5) as r:
+        with _tg_opener().open(req, timeout=TG_SEND_TIMEOUT) as r:
             return json.loads(r.read().decode()).get("ok", False)
     except Exception as e:
         log.warning(f"telegram delete failed: {e}")
@@ -1541,6 +1587,7 @@ def _notify_worker():
                 else:
                     item = None
                     break
+            _beat("notify")
             text = item["text"]
             if item["class"] in ("critical", "warning"):
                 _deliver(text, urgent=(item["class"] == "critical"))
@@ -1636,7 +1683,14 @@ def _maybe_confirm_pending(evt, data):
     cmd = CONFIRM_EVENTS.get(evt)
     if not cmd:
         return False
+    m = re.match(r"\s*(?:mins\s*=\s*)?(\d+)", str(data.get("data", "") if isinstance(data, dict) else data))
+    event_mins = int(m.group(1)) if m else None
     with _pending_conf_lock:
+        conf = _pending_conf.get(cmd)
+        # An older request's ack (/mainsdelay 10 then 20) must not "confirm"
+        # the newer value: leave it pending and let this event be an Update.
+        if conf is not None and event_mins is not None and conf.get("mins") not in (None, event_mins):
+            return False
         conf = _pending_conf.pop(cmd, None)
         if conf is not None:
             _persist_pending_conf_locked()
@@ -1789,7 +1843,9 @@ def process_event(evt, seq, data):
     # Dropped noise: the agent ACK ("Shutdown request accepted") adds no
     # information — the "Shutting Down" command + PVE "Confirmed Offline"
     # pair already tells the story. Skip silently (seq still advances).
-    if evt == "shutdown_webhook_ok":
+    # manual_on likewise: the /on command reply already told the user, and as
+    # an info event it would arrive ~90s late, after "Wake Signal Sent".
+    if evt in ("shutdown_webhook_ok", "manual_on"):
         log.debug(f"dropping noisy {evt} (seq={seq})")
         return
     # WAN handshake events bypass the taxonomy lookup: suspect is never
@@ -1815,7 +1871,10 @@ def process_event(evt, seq, data):
     # (tonight's 14s "Internet Restored" with no outage anyone noticed).
     # Dropped silently: no message AND no /history entry (the shutdown's
     # open entry is discarded as a flap, not closed as an outage).
-    if evt == "wan_restored":
+    # Once "Internet Down — Confirmed" went out, the user is owed a
+    # "Restored" no matter how short: firmware measures downtime from the
+    # confirm, so the real outage was already 60-120s longer than secs.
+    if evt == "wan_restored" and not _wan_confirmed:
         secs = _event_downtime_sec(data)
         if secs is not None and secs < WAN_ALERT_MIN_SEC:
             log.debug(f"dropping sub-threshold {evt} ({secs}s, seq={seq})")
@@ -1854,8 +1913,9 @@ def process_event(evt, seq, data):
     elif evt == "wan_restored":
         _wan_confirmed = False
         _clear_wan_pending("wan_restored event")
-        _history_close(_event_downtime_sec(data), min_sec=WAN_ALERT_MIN_SEC,
-                       cause="wan")
+        # Sub-threshold unconfirmed flaps returned early above; anything here
+        # was alerted (or long enough), so it is always a real history entry.
+        _history_close(_event_downtime_sec(data), cause="wan")
     if evt in VERIFY_ONLINE:
         # Single online voice: the ESP's own liveness message would double
         # the PVE-verified confirmation minutes later. Verify (which notifies)
@@ -1912,8 +1972,11 @@ def _reconcile_once():
                 # The ESP's sequence restarted below ours (NVS wiped /
                 # reflashed). If we kept our higher mark, /events?since=N
                 # would return nothing forever and we'd be silently deaf.
-                log.warning(f"ESP seq reset detected (pi={_last_seq}, esp={esp_seq}) — resyncing")
-                _last_seq = esp_seq
+                # Resync to 0, not esp_seq: the post-reset ring holds events
+                # 1..esp_seq (esp_booted, maybe mains_down) that must still be
+                # processed; anything older than the ring raises a gap alert.
+                log.warning(f"ESP seq reset detected (pi={_last_seq}, esp={esp_seq}) — resyncing from 0")
+                _last_seq = 0
                 _save_seq()
             _track_mains_stable_from_esp(state)
             _maybe_adopt_wan_confirmed_from_state(state)
@@ -1938,7 +2001,7 @@ def _reconcile_once():
             elif now - _sensor_dead_since >= SENSOR_DEAD_SEC and not _sensor_blind_announced:
                 # Announce ONCE per blind episode — never every 45s.
                 notify_event("sensor_blind", "warning",
-                             "⚠️ <b>Sensor Blind</b>\n\nESP32 unreachable ≥45s. No false alerts — authority stays autonomous.")
+                             "⚠️ <b>Sensor Blind</b>\n\nESP32 unreachable for 45s+. It keeps protecting the server on its own; alerts resume when it's reachable again.")
                 _sensor_blind_announced = True
             return
 
@@ -1993,7 +2056,7 @@ class NotifyHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers(); return
         params = urllib.parse.parse_qs(parsed.query)
         token = params.get("token", [""])[0]
-        if token != NOTIFY_TOKEN:
+        if not NOTIFY_TOKEN or not hmac.compare_digest(token.encode(), NOTIFY_TOKEN.encode()):
             self.send_response(403); self.end_headers(); self.wfile.write(b"forbidden")
             return
         evt = params.get("event", [""])[0]
@@ -2036,7 +2099,7 @@ def register_commands():
     req = urllib.request.Request(url, data=data,
                                  headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _tg_opener().open(req, timeout=TG_POLL_TIMEOUT + 5) as r:
+        with _tg_opener().open(req, timeout=TG_SEND_TIMEOUT) as r:
             return json.loads(r.read().decode()).get("ok", False)
     except Exception as e:
         log.warning(f"register commands failed: {e}")
@@ -2436,11 +2499,11 @@ def cmd_on():
                 return "❌ ESP32 unreachable."
             if prox_status == "unknown":
                 return ("⚠️ Wake commanded — couldn't verify the server's state"
-                        " (API unreachable), so the pending shutdown was cancelled.\n\n"
+                        " (API unreachable). Any pending shutdown is cancelled.\n\n"
                         "The wake signal goes out once power settles — the server can"
                         " take a few minutes to come up. Confirmation follows when it's"
                         " actually online.")
-            return ("✅ Wake commanded — the pending shutdown was cancelled.\n\n"
+            return ("✅ Wake commanded — any pending shutdown is cancelled.\n\n"
                     "The wake signal goes out once power settles — the server can take"
                     " a few minutes to come up. Confirmation follows when it's"
                     " actually online.")

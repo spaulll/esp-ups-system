@@ -19,7 +19,7 @@ const char* WIFI_SSID            = "__WIFI_SSID__";
 const char* WIFI_PASS            = "__WIFI_PASS__";
 const uint8_t MAIN_ROUTER_BSSID[] = __WIFI_BSSID_BYTES__;
 const char* OTA_PASSWORD         = "__OTA_PASSWORD__";
-const char* FW_VERSION           = "V10.1";
+const char* FW_VERSION           = "V10.2";
 
 const char* PROXMOX_IP           = "__PROXMOX_IP__";
 const char* SHUTDOWN_URL         = "__PROXMOX_SHUTDOWN_URL__";
@@ -60,6 +60,12 @@ const unsigned long WK_STABILIZE_MS      = 300000; // strict: 5 min continuous m
 const unsigned long WK_FLAP_MEMORY_MS    = 1800000; // stay strict for 30 min after flapping
 const unsigned long WK_UNSTABLE_ALERT_MS = 3600000; // alert once after 1h stuck waiting
 const unsigned long WK_ABORT_DOWN_MS     = 10000;  // abort wake if mains down >10s while waiting
+// A wake started soon after an ACKed shutdown webhook must first SEE the node
+// go down: a node still draining guests answers ping + :8006, which would be
+// a false online_confirmed right before it powers off (and nobody wakes it).
+// If it is still alive this long after the ACK, it never went down: adopt it.
+const unsigned long SHUTDOWN_DRAIN_MAX_MS = 1800000; // 30 min (guests stop one by one, 180s timeout each)
+const uint8_t       DOWN_PROOF_FAILS      = 2;      // consecutive failed liveness checks
 // Shutdown-side: a return is only "real" after this long, and only then
 // cancels/resets the countdown (otherwise the timer pauses and resumes):
 const unsigned long MAINS_REAL_RETURN_MS = 60000;
@@ -149,6 +155,7 @@ ShdPhase sdPhase = SHD_IDLE;
 uint8_t sdRetry = 0;
 unsigned long sdLastTry = 0;
 bool bootReArmPending = false;   // auto-flags set at boot: probe before webhook
+unsigned long sdAckAt = 0;       // millis() of the last ACKed shutdown webhook (0 = none)
 
 enum WakePhase { WK_IDLE, WK_SETTLING, WK_POLLING, WK_FAILED };
 WakePhase wakePhase = WK_IDLE;
@@ -157,6 +164,10 @@ unsigned long lastLiveness = 0;
 unsigned long lastReWol = 0;
 uint8_t wolAttempts = 0;
 bool wakeFailedEmitted = false;
+bool wakeManual = false;        // /on-initiated: user forced it, never hold for mains
+bool wakeNeedDownProof = false; // see SHUTDOWN_DRAIN_MAX_MS
+uint8_t wakeDownFails = 0;
+unsigned long wakeLastProofCheck = 0;
 // V9 stability state:
 uint8_t wakeBlips = 0;          // mains down->up flips counted during a pre-WOL wait
 bool wakeStrict = false;        // requires WK_STABILIZE_MS of continuous mains
@@ -173,9 +184,9 @@ unsigned long mainsLastAccumAt = 0;
 unsigned long lastWakeEndedAt = 0;
 
 unsigned long mainsEffectiveDelayMs() {
-  if (lastWakeEndedAt != 0 &&
-      (millis() - lastWakeEndedAt < ADAPTIVE_WINDOW_MS)) {
-    return ADAPTIVE_SHORT_DELAY_MS;
+  if (lastWakeEndedAt != 0) {
+    if (millis() - lastWakeEndedAt < ADAPTIVE_WINDOW_MS) return ADAPTIVE_SHORT_DELAY_MS;
+    lastWakeEndedAt = 0;   // window over; never re-arm after millis() wraps (~49.7d)
   }
   return mainsDelayMs;
 }
@@ -208,7 +219,7 @@ void requestWanProbe();
 void confirmWan(const char* src);
 void clearWan(const char* src);
 void executeShutdown(const char* mode);
-void startWake();
+void startWake(bool manual = false);
 void resetWakeGuard();
 void sendWolBurst();
 void handleShutdownProgress(unsigned long now);
@@ -579,6 +590,8 @@ void handleShutdownProgress(unsigned long now) {
     // claim offline here — the Pi's PVE-API verification is the sole
     // offline authority (it emits "Proxmox Confirmed Offline").
     addEvent("shutdown_webhook_ok");
+    sdAckAt = millis();
+    if (sdAckAt == 0) sdAckAt = 1;
     sdPhase = SHD_IDLE;
   } else {
     sdRetry++;
@@ -601,11 +614,16 @@ void resetWakeGuard() {
   wkWaitDownSince = 0;
 }
 
-void startWake() {
+void startWake(bool manual) {
   wakePhase = WK_SETTLING;
   wakeTs = millis();
   wolAttempts = 0;
   wakeFailedEmitted = false;
+  wakeManual = manual;
+  wakeNeedDownProof = (sdAckAt != 0 && millis() - sdAckAt < SHUTDOWN_DRAIN_MAX_MS);
+  if (!wakeNeedDownProof) sdAckAt = 0;
+  wakeDownFails = 0;
+  wakeLastProofCheck = 0;
   // No stale shutdown-webhook retry may hit a server that is being woken.
   sdPhase = SHD_IDLE;
   // V9 flutter guard: re-arm strict mode if we are still inside the flap
@@ -626,6 +644,20 @@ void startWake() {
   // the Pi wording is "Preparing to Wake / waiting for power to settle".
   // Actual dispatch is signalled separately by wol_dispatched below.
   addEvent("wake_sequence_start");
+}
+
+void completeWake(unsigned long now) {
+  addEvent("online_confirmed");
+  clearFlags();
+  resetFailureWindows();
+  wakePhase = WK_IDLE;
+  wolAttempts = 0;
+  sdAckAt = 0;
+  wakeNeedDownProof = false;
+  lastWakeEndedAt = now;
+  if (lastWakeEndedAt == 0) lastWakeEndedAt = 1;
+  wakeManual = false;
+  resetWakeGuard();
 }
 
 void handleWakeProgress(unsigned long now) {
@@ -650,6 +682,7 @@ void handleWakeProgress(unsigned long now) {
           if (wakeStrict) wakeStabilizeUntil = now + WK_STABILIZE_MS;
         }
       }
+      bool settled = false;
       if (wakeStrict && !sim) {
         if (!mainsUpNow()) {
           // Persistent outage during the wait: abort, never boot into it.
@@ -661,15 +694,50 @@ void handleWakeProgress(unsigned long now) {
             addEvent("wake_aborted", "reason=mains_down");
             break;
           }
-        } else if (now >= wakeStabilizeUntil) {
-          sendWolBurst();
-          addEvent("wol_dispatched");
-          wakePhase = WK_POLLING;
-          wakeTs = now;
-          lastLiveness = now;
-          lastReWol = now;
+        } else if ((long)(now - wakeStabilizeUntil) >= 0) {   // wrap-safe
+          settled = true;
         }
+      } else if (!wakeManual && !mainsUpNow()) {
+        // Classic auto wake: power failed again during the settle. Never
+        // send WOL into an outage; restart the full settle once it returns.
+        wakeTs = now;
       } else if (now - wakeTs >= SETTLE_MS) {
+        settled = true;
+      }
+      // WOL is a LAN broadcast: without WiFi it goes nowhere. Hold.
+      if (settled && WiFi.status() != WL_CONNECTED) settled = false;
+      if (settled && wakeNeedDownProof) {
+        // Shutdown was ACKed recently: wait until the node is really off,
+        // otherwise its still-running services fake a successful wake.
+        settled = false;
+        if (wakeLastProofCheck == 0 || now - wakeLastProofCheck >= PROX_POLL_MS) {
+          wakeLastProofCheck = now;
+          // Ping only: pveproxy (:8006) stops early in a shutdown while the
+          // node is still powering off; only "no ping" means it is really off.
+          IPAddress pip;
+          pip.fromString(PROXMOX_IP);
+          if (Ping.ping(pip, 1)) {
+            wakeDownFails = 0;
+            if (now - sdAckAt >= SHUTDOWN_DRAIN_MAX_MS) {
+              if (nodeLivenessOk()) {
+                // Never went down after the ACK: it is up, adopt reality.
+                completeWake(now);
+                break;
+              }
+              // Pingable but API dead for 30 min: stop waiting, let the
+              // normal WOL/liveness cycle decide (never wait forever).
+              wakeNeedDownProof = false;
+              sdAckAt = 0;
+              settled = true;
+            }
+          } else if (++wakeDownFails >= DOWN_PROOF_FAILS) {
+            wakeNeedDownProof = false;
+            sdAckAt = 0;
+            settled = true;
+          }
+        }
+      }
+      if (settled) {
         sendWolBurst();
         addEvent("wol_dispatched");
         wakePhase = WK_POLLING;
@@ -678,7 +746,9 @@ void handleWakeProgress(unsigned long now) {
         lastReWol = now;
       }
       // One calm "power is unstable" message after 1h stuck in the wait.
-      if (!sim && !wakeUnstableNotified &&
+      // Only when power actually flapped: a single long outage during an
+      // auto-wake hold is not "unstable" and must not be worded as such.
+      if (!sim && !wakeUnstableNotified && (wakeBlips > 0 || wakeStrict) &&
           (now - wakeWaitStartedAt >= WK_UNSTABLE_ALERT_MS)) {
         wakeUnstableNotified = true;
         addEvent("power_unstable");
@@ -686,16 +756,16 @@ void handleWakeProgress(unsigned long now) {
       break;
     }
     case WK_POLLING:
+      if (WiFi.status() != WL_CONNECTED) {
+        // No link: neither WOL nor liveness can work. Pause the re-WOL
+        // clock so a router reboot cannot burn every attempt into wake_failed.
+        lastReWol = now;
+        break;
+      }
       if (now - lastLiveness >= PROX_POLL_MS) {
         lastLiveness = now;
         if (nodeLivenessOk()) {
-          addEvent("online_confirmed");
-          clearFlags();
-          resetFailureWindows();
-          wakePhase = WK_IDLE;
-          wolAttempts = 0;
-          lastWakeEndedAt = now;
-          resetWakeGuard();
+          completeWake(now);
         }
         // MAX_WOL counts re-sends AFTER the initial burst, so wake_failed
         // means initial + MAX_WOL (6) bursts total.
@@ -720,12 +790,7 @@ void handleWakeProgress(unsigned long now) {
       if (now - lastLiveness >= PROX_POLL_MS) {
         lastLiveness = now;
         if (nodeLivenessOk()) {
-          addEvent("online_confirmed");
-          clearFlags();
-          resetFailureWindows();
-          wakePhase = WK_IDLE;
-          lastWakeEndedAt = now;
-          resetWakeGuard();
+          completeWake(now);
         }
       }
       break;
@@ -900,7 +965,7 @@ void handlePendingCommand() {
         manualOffWhileMainsDown = false;
         saveState();
         addEvent("manual_on");
-        startWake();
+        startWake(true);
       } else if (mainsDownNotified || wanDownNotified) {
         // /on during EITHER countdown suspends the auto-shutdown for this
         // outage (mains or WAN). The node is still up — no wake is needed
@@ -913,7 +978,7 @@ void handlePendingCommand() {
         // outside the ESP's shutdown path). Was a silent no-op, so /on
         // appeared to do nothing while the node stayed off.
         addEvent("manual_on");
-        startWake();
+        startWake(true);
       }
       break;
     case CMD_SHUTDOWN:
@@ -923,7 +988,19 @@ void handlePendingCommand() {
         // webhook never acked). Re-arm the webhook without touching flags or
         // outage cause, and emit a distinct retry event so the Pi can run
         // offline verification with the manual reason.
+        // An operator /off always latches the manual cause (v1 semantics):
+        // without it, restore logic would auto-wake the node right after.
+        // Re-evaluated on every /off: a stale manualOffWhileMainsDown=1 from
+        // an earlier /off during an outage would otherwise let restore
+        // logic auto-wake a node the user just turned off with mains up.
+        sdManual = true;
+        manualOffWhileMainsDown = !mainsUpNow();
+        manualOverride = false;
+        saveState();
         wakePhase = WK_IDLE;
+        wolAttempts = 0;
+        wakeFailedEmitted = false;
+        resetWakeGuard();
         sdPhase = SHD_SENDING;
         sdRetry = 0;
         sdLastTry = 0;
@@ -1202,7 +1279,10 @@ void loop() {
   // causes 6 failed webhook events or a blind shutdown.
   if (bootReArmPending && WiFi.status() == WL_CONNECTED) {
     bootReArmPending = false;
-    if (nodeLivenessOk()) {
+    if (wakePhase != WK_IDLE || !isNodeDown()) {
+      // An operator /on already took over (wake running or flags cleared):
+      // the wake sequence owns liveness — no second online_confirmed.
+    } else if (nodeLivenessOk()) {
       clearFlags();
       resetFailureWindows();
       addEvent("online_confirmed");
@@ -1221,7 +1301,9 @@ void loop() {
   }
   // if node is down, check for restore conditions
   if (isNodeDown()) {
-    if (sdPhase != SHD_SENDING && restoreConditionsMet()) {
+    // Never auto-wake before the boot re-arm probe has decided whether the
+    // node is already up (it needs WiFi; WOL without a link goes nowhere).
+    if (!bootReArmPending && sdPhase != SHD_SENDING && restoreConditionsMet()) {
       startWake();
     }
     return;
@@ -1281,7 +1363,10 @@ void loop() {
   // Manual override lasts until BOTH causes have cleared: a /on during a
   // mains OR WAN countdown suspends that outage's auto-shutdown. Restoring
   // only one cause is not enough to re-arm the other.
-  if (manualOverride && mainsUp && wanUp) {
+  // "Up" means the outage is really over (mains_restored after the 60s
+  // proof / wan_restored), not a candidate return that may still fall back
+  // into an already-expired countdown and fire an instant shutdown.
+  if (manualOverride && mainsUp && wanUp && !mainsDownNotified && !wanDownNotified) {
     manualOverride = false;
     saveState();
   }

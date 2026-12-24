@@ -11,7 +11,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DRY=0
-if [ "${1:-}" = "--dry-run" ]; then DRY=1; fi
+# Strict argument parsing: a typo like --dryrun must never become a live deploy.
+case "$#:${1:-}" in
+    0:) ;;
+    1:--dry-run) DRY=1 ;;
+    *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
 
 [ -f .env ] || { echo ".env missing — cp .env.example .env"; exit 1; }
 ENV_ASSIGNMENTS=$(python3 scripts/load_env.py .env) || {
@@ -97,20 +102,45 @@ SUDO "install -d -o root -g root -m 700 \
     install -o root -g root -m 600 /etc/systemd/system/ups-monitor.service \
       /var/backups/ups-monitor/$STAMP/ups-monitor.service; \
   fi && \
-  echo backup OK"
+  if [ -f /etc/logrotate.d/ups-monitor ]; then \
+    install -o root -g root -m 600 /etc/logrotate.d/ups-monitor \
+      /var/backups/ups-monitor/$STAMP/logrotate-ups-monitor; \
+  fi && \
+  echo backup OK: /var/backups/ups-monitor/$STAMP"
 
 echo "==> 3. Push code (self-contained) + service + logrotate"
 SCP "$TMP/ups-monitor.py"     "$PI:$RMTMP/ups-monitor.py"
 SCP pi/ups-monitor.service    "$PI:$RMTMP/ups-monitor.service"
 SCP pi/logrotate-ups-monitor  "$PI:$RMTMP/logrotate-ups-monitor"
 
-echo "==> 4. Install + restart + verify"
-SUDO "install -d -o root -g root -m 700 /var/lib/ups-monitor && \
-  install -o root -g root -m 700 $RMTMP/ups-monitor.py /usr/local/bin/ups-monitor.py && \
-  install -o root -g root -m 644 $RMTMP/ups-monitor.service /etc/systemd/system/ups-monitor.service && \
-  install -o root -g root -m 644 $RMTMP/logrotate-ups-monitor /etc/logrotate.d/ups-monitor && \
-  systemctl daemon-reload && systemctl restart ups-monitor && sleep 5 && \
-  systemctl is-active ups-monitor && journalctl -u ups-monitor -n 10 --no-pager"
+echo "==> 4. Install + restart + verify (auto-rollback on failure)"
+# Type=notify: restart returns once READY=1 is sent. Then the service must
+# stay active with no automatic restarts for 30s (a crash on the first
+# Telegram/ESP poll would otherwise pass a 5s is-active check). Any failure
+# restores the backup taken in step 2 and exits non-zero (no tag).
+VERIFY_SEC=30
+SUDO "B=/var/backups/ups-monitor/$STAMP
+rollback() {
+  echo \"DEPLOY FAILED — restoring backup \$B\" >&2
+  [ -f \"\$B/ups-monitor.py\" ] && install -o root -g root -m 700 \"\$B/ups-monitor.py\" /usr/local/bin/ups-monitor.py
+  [ -f \"\$B/ups-monitor.service\" ] && install -o root -g root -m 644 \"\$B/ups-monitor.service\" /etc/systemd/system/ups-monitor.service
+  [ -f \"\$B/logrotate-ups-monitor\" ] && install -o root -g root -m 644 \"\$B/logrotate-ups-monitor\" /etc/logrotate.d/ups-monitor
+  systemctl daemon-reload; systemctl restart ups-monitor
+  journalctl -u ups-monitor -n 20 --no-pager
+  exit 1
+}
+install -d -o root -g root -m 700 /var/lib/ups-monitor || rollback
+install -o root -g root -m 700 $RMTMP/ups-monitor.py /usr/local/bin/ups-monitor.py || rollback
+install -o root -g root -m 644 $RMTMP/ups-monitor.service /etc/systemd/system/ups-monitor.service || rollback
+install -o root -g root -m 644 $RMTMP/logrotate-ups-monitor /etc/logrotate.d/ups-monitor || rollback
+systemctl daemon-reload || rollback
+systemctl restart ups-monitor || rollback
+N0=\$(systemctl show -p NRestarts --value ups-monitor)
+sleep $VERIFY_SEC
+systemctl is-active --quiet ups-monitor || rollback
+[ \"\$(systemctl show -p NRestarts --value ups-monitor)\" = \"\$N0\" ] || rollback
+systemctl is-active ups-monitor
+journalctl -u ups-monitor -n 10 --no-pager"
 
 TAG="pi-$(date +%Y%m%d-%H%M%S)"
 git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git tag "$TAG"
