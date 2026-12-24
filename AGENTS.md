@@ -9,7 +9,8 @@ gates, and locked architecture decisions (Appendix A/B). Read it before any work
 - Branches: `main` (default — all v2 work happens here) and `legacy` (frozen
   sanitized v1 snapshot: `main.cpp`, `ups-monitor.py`, `README.md` = v1 system doc).
 - v1 code is inspiration only. v2 code lives in `firmware/`, `pi/`, `deploy/`,
-  `hardware/`, `tests/`.
+  `hardware/`, `tests/`, and `proxmox/` (the node's shutdown agent, an exact
+  copy of `/usr/local/bin/shutdown-webhook.py` + its unit; no deploy script).
 - History restart was deliberate: the old repo was deleted because v1 committed
   real secrets. Run `scripts/sanitize.py` before EVERY commit — placeholders
   only, never real credentials.
@@ -74,7 +75,7 @@ gates, and locked architecture decisions (Appendix A/B). Read it before any work
 - `python3 scripts/inject.py <file> [--inplace]` — run with parsed values
   exported only for that command, e.g.
   `(set -a; eval "$(python3 scripts/load_env.py .env)"; python3 scripts/inject.py <file>)`.
-- `python3 -m py_compile pi/ups-monitor.py scripts/*.py` — quick syntax check.
+- `python3 -m py_compile pi/ups-monitor.py scripts/*.py proxmox/*.py` — quick syntax check.
 - `python3 -m pytest -q` — full Pi/deploy/service/sanitize test suite.
 - `bash -n deploy/*.sh` — shell syntax check.
 - Deploy (only with explicit approval): `deploy/deploy-pi.sh` (supports

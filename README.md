@@ -138,7 +138,7 @@ Type `/` in the bot chat to see the menu.
 | PC817 optocoupler module | Ready-made module; see [wiring notes](hardware/optocoupler-wiring.md) |
 | 5V USB charger | Plug it into the **wall**, not into the UPS, so it loses power in a cut |
 | Raspberry Pi | Any model that runs Python 3 and systemd |
-| Proxmox server | Wake-on-LAN enabled in the BIOS, plus a small HTTP shutdown agent (not included in this repo) |
+| Proxmox server | Wake-on-LAN enabled in the BIOS, plus the small shutdown agent in [`proxmox/`](proxmox/) |
 | UPS | Powers the server, the Pi, the ESP32 and your router |
 
 > ⚠️ **Safety first:** never connect mains voltage to the ESP32 or the optocoupler. The USB charger provides the isolation. See [`hardware/optocoupler-wiring.md`](hardware/optocoupler-wiring.md).
@@ -171,6 +171,7 @@ Both deploy scripts create a git tag only after a verified success. The ESP32 up
 ```text
 firmware/   🧠 ESP32 firmware (PlatformIO): power sensing, countdowns, shutdown, Wake-on-LAN
 pi/         🍓 Raspberry Pi bot: Telegram, ntfy, event sync, server checks, systemd unit
+proxmox/    🖥️ Shutdown agent that runs on the Proxmox server (port 9999)
 hardware/   💡 Optocoupler wiring notes
 deploy/     🚀 Deploy scripts for the Pi and the ESP32
 scripts/    🔐 Secret scanner, secret injection, safe .env parser, ESP32 update pre-check
