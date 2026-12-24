@@ -1,141 +1,222 @@
-# UPS Monitor v2
+<div align="center">
 
-Optocoupler-based UPS power monitor for a Proxmox homelab. Rebuild of the
-v1 system (branch [`legacy`](../../tree/legacy)) — v1 inferred mains state from
-network reachability (TCP probe to 192.168.0.2) which produced constant fake
-powercut alerts. v2 measures electricity directly on a GPIO; the network is
-used only for actuation (shutdown webhook, WOL) and reporting (Telegram/ntfy).
+# ⚡ ESP UPS System
 
-**Read [`UPGRADE_PLAN.md`](UPGRADE_PLAN.md) first** — it is the single source
-of truth for scope, phased TODOs, acceptance gates, locked timings (Appendix B),
-event taxonomy (Appendix A), and deployment automation.
+**Your homelab notices a power cut, shuts the server down safely, and turns it back on when power returns, without you having to do anything.**
 
-## Architecture
+![ESP32](https://img.shields.io/badge/ESP32-PlatformIO-E7352C?logo=espressif&logoColor=white)
+![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-Python%203-A22846?logo=raspberrypi&logoColor=white)
+![Proxmox](https://img.shields.io/badge/Proxmox-auto%20shutdown%20%26%20wake-E57000?logo=proxmox&logoColor=white)
+![Telegram](https://img.shields.io/badge/Alerts-Telegram%20%2B%20ntfy-26A5E4?logo=telegram&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-409%20passing-brightgreen)
 
+</div>
+
+---
+
+## 🤔 What is this?
+
+A UPS keeps your server running for a while when the power goes out, but the battery only lasts so long. If nothing shuts the server down in time, it crashes when the battery dies, and it stays off after the power comes back.
+
+This project handles that automatically:
+
+1. 🔌 **Detects a power cut within 3 seconds**, by sensing the wall power electrically.
+2. 📱 **Sends you a Telegram message** with a live countdown.
+3. 🛑 **Shuts the server down safely** if the power stays out (after 5 minutes by default).
+4. 🔄 **Turns the server back on** with Wake-on-LAN once the power is back and steady.
+5. ✅ **Confirms each step** ("Confirmed Offline", "Confirmed Online") by checking the server itself.
+
+It does the same if your **internet** stays down for too long (10 minutes by default).
+
+---
+
+## 🗺️ How it fits together
+
+```mermaid
+flowchart LR
+    WALL["⚡ Wall power"] --> CHG["🔌 5V USB charger<br/>plugged into the wall"]
+    CHG --> OPTO["💡 Optocoupler<br/>safe electrical isolation"]
+    OPTO -->|"GPIO 13"| ESP["🧠 ESP32<br/>makes every decision"]
+    ESP -->|"safe shutdown"| SRV["🖥️ Proxmox server"]
+    ESP -->|"Wake-on-LAN"| SRV
+    ESP <-->|"events and commands"| PI["🍓 Raspberry Pi<br/>the messenger"]
+    PI --> TG["📱 Telegram"]
+    PI -.->|"if Telegram fails"| NTFY["🔔 ntfy"]
+    TG -->|"/status /on /off"| PI
+
+    subgraph UPS["🔋 Running on UPS battery"]
+        ESP
+        PI
+        SRV
+    end
 ```
-Wall mains ──→ 5V USB adapter ──→ PC817 optocoupler ──→ ESP32 GPIO 13 (D13)
-                                                           │
-                                      ┌────────────────────┤
-                                      ▼                    ▼
-                                  Pi brain            Telegram / ntfy
-                                 (reconciler,          (notification)
-                                  webhook, PVE,
-                                  countdown cards)
-```
 
-- **ESP32** (autonomy authority): GPIO 13 mains detection, 60s return proof, V9 power-stability rules, event ledger, WOL/shutdown, WiFi BSSID-locked
-- **Pi** (control plane, thin): `/state` + `/events` reconciler, Telegram bot, ntfy fallback, PVE verification — never mutates state
-- **Notifications**: Telegram primary, ntfy fallback, info coalescing (90s window), live countdown cards and live `/status`
-
-## Branch layout
-
-| Branch | Purpose |
+| Part | Job |
 |---|---|
-| `main` | v2 rebuild — all work happens here |
-| `legacy` | sanitized v1 snapshot: firmware `main.cpp`, Pi `ups-monitor.py`, `README.md` (v1 system doc) |
+| 🧠 **ESP32** | Watches the power and the internet, runs the countdowns, shuts the server down and wakes it up. It works on its own, even if the Pi is offline. |
+| 🍓 **Raspberry Pi** | Sends you the messages and passes your Telegram commands to the ESP32. It never makes power decisions. |
+| 💡 **Optocoupler + USB charger** | The charger goes dark the moment wall power is lost, and the optocoupler passes that signal to the ESP32 without connecting it to mains. |
 
-## Current state
+> **Why sense electricity directly?** Version 1 guessed whether power was out by pinging a device on the network. Network hiccups caused constant false "power cut" alerts. Version 2 measures the power itself, so a network glitch can't trigger a shutdown.
 
-| Area | Status |
-|---|---|
-| Firmware v2 (GPIO D13, V9 stability rules, event ledger, WOL/shutdown) | ✅ Implemented — RAM PlatformIO build clean |
-| Pi control plane (reconciler, Telegram/ntfy, PVE verification) | ✅ Implemented — 409 pytest green |
-| Optocoupler hardware bring-up | ✅ Wired, verified — 20/20 matrix passed |
-| Production hardening (Phases 0–3) | ✅ Implemented and committed |
-| Documentation + automated verification (Phase 4) | ✅ Docs synced, automated checks green |
-| Live rollout | ✅ Running in production; every deploy/OTA is operator-gated (explicit approval) |
+---
 
-## Repository layout
+## ⏱️ What happens in a power cut
 
+```mermaid
+flowchart TD
+    A["⚡ Power goes out"] --> B{"Still out<br/>after 3 seconds?"}
+    B -->|No| BLIP["😌 Just a blip<br/>counted, no alarm"]
+    B -->|Yes| C["🔴 Telegram: Utility Power Lost<br/>5-minute countdown starts"]
+    C --> D{"Power back and steady<br/>for 60 seconds?"}
+    D -->|Yes| OK["🟢 Power Restored<br/>countdown cancelled"]
+    D -->|"No, time is up"| E["🔴 Safe shutdown sent to the server"]
+    E --> F["✅ Proxmox Confirmed Offline"]
+    F --> G{"Power back?"}
+    G -->|Yes| H["⏳ Wait 30 seconds<br/>for power to settle"]
+    H --> I["🟡 Wake signal sent"]
+    I --> J["✅ Proxmox Confirmed Online"]
 ```
-scripts/       sanitize.py, inject.py, load_env.py (safe .env parser), ota_preflight.py
-firmware/      ESP32 PlatformIO project (GPIO mains sense, V9 state machine, WOL, shutdown agent)
-pi/            Pi brain: Telegram bot, event reconciler, ntfy fallback, PVE verification, service + logrotate
-hardware/      Optocoupler wiring notes (PC817 + 5V adapter, isolated)
-deploy/        deploy-pi.sh, ota-esp32.sh (inject creds into /dev/shm copies at push time)
-tests/         Pi/deploy/service/sanitize pytest suite
+
+What you see on your phone:
+
+```text
+🔴 Utility Power Lost
+The server will shut down in 5 minutes if power doesn't return.
+Tap /status to watch the countdown.
+
+🔴 Shutting Down — Power Timeout
+Power has been out past the limit. Sending shutdown to the server now.
+
+✅ Proxmox Confirmed Offline
+
+🟡 Preparing to Wake
+Waiting for power to settle before sending the wake signal.
+
+✅ Proxmox Confirmed Online
+⏱ Power was out for 23m 40s in total.
 ```
 
-Secrets live only in a git-ignored `.env` (chmod 600, template `.env.example`).
-Sources carry `__PLACEHOLDER__` tokens. Deploy scripts parse `.env` with
-`scripts/load_env.py` (no shell evaluation), export values only to the
-short-lived step that needs them (`inject.py` subshell; `OTA_PASSWORD` only
-to the `pio` upload process, whose custom in-process uploader reads it from
-env — never argv or upload logs), build injected copies in `/dev/shm`, and
-clean them up on exit. Cred-embedded code and firmware binaries are never persisted
-on this machine.
+---
 
-Deploy hardening: the Pi monitor is installed root:root `0700`, backups are
-`0700` directories with `0600` files, `/var/lib/ups-monitor` is `0700` (also
-`StateDirectory=ups-monitor` in the unit), and logs are `0600` with logrotate
-`copytruncate`. Timestamped deploy tags are created only after verified
-success (failed preflight/deploy leaves no tag). OTA pre-flight
-(`scripts/ota_preflight.py`) fails closed on malformed `/state` JSON and
-refuses active incidents, countdowns, wake/shutdown progress, or GPIO test
-override.
+## ✨ Features
 
-## Key timings and behavior (V9)
+- 🎯 **No false alarms.** Power is measured electrically, dips under 3 seconds are only counted as blips, and a return must hold for 60 seconds before the countdown is cancelled.
+- 🌐 **Internet watchdog.** If the internet is down for 10 minutes, the server shuts down too. Both the ESP32 and the Pi check before an outage counts as real.
+- 🌩️ **Handles flickering power.** If the power keeps flickering, the server stays off until power has been steady for 5 minutes, so it doesn't boot into an unstable supply.
+- 🔁 **Keeps trying to wake the server.** If the server doesn't come up, the wake signal is re-sent up to 5 more times.
+- 📲 **Live countdown.** `/status` updates the same message every few seconds, so your chat doesn't fill up.
+- 🔕 **Fewer notifications.** Minor updates are grouped into one message, and important alerts are sent right away.
+- 🛟 **Backup alerts.** If Telegram is unreachable, alerts go to ntfy instead. Anything that fails both is listed by `/missed`.
+- 💾 **Survives reboots.** Settings, countdowns and the event log are saved, so restarting the ESP32 or the Pi doesn't lose state or send duplicate alerts.
+- 🔐 **No secrets in the code.** Passwords and tokens live only in a private `.env` file and are added at deploy time.
 
-See `UPGRADE_PLAN.md` Appendix B for the complete source-of-truth table.
+---
 
-- **Mains**: active-LOW optocoupler on GPIO 13, sampled every 50ms; 3s stable
-  low starts the countdown (default 5 min, `/mainsdelay` 1–720). A return
-  pauses the countdown and must stay stable for 60s before cancelling; a short
-  dip (<3s) is a blip. Within 1h of a completed wake, the effective re-shutdown
-  delay drops to 3 min.
-- **WAN**: TCP egress probes every 15s (`8.8.8.8:443` / `1.1.1.1:443`, 2s each).
-  60s continuous failure emits `wan_suspect`; the Pi double-checks its own
-  vantage point and confirms only if both probes fail. The countdown (default
-  10 min, `/wantimeout` 5–120) starts only on confirmation; ESP auto-confirms
-  after 60s of Pi silence. WiFi loss makes WAN unknown until a fresh probe;
-  restore requires 30s sustain, and Pi drops sub-60s restores silently.
-- **Shutdown/wake**: shutdown webhook retries every 10s ×6, with PVE API
-  verification as the sole offline authority. Wake waits 30s settle → initial
-  WOL burst ×3 → liveness (ICMP + TCP `:8006`) every 15s → re-WOL every 120s
-  up to 5 re-sends (6 bursts total) → `wake_failed`. More than 2 mains flips
-  while waiting enters strict mode (5 min continuous power, 30 min flap
-  memory); mains down >10s during strict wait emits `wake_aborted` with no WOL;
-  `power_unstable` is sent once after 1h stuck waiting. `wake_sequence_start`
-  means "preparing"; `wol_dispatched` means the signal was actually sent.
-- **Reboot safety**: flags, delays, event seq, and countdown remainders are
-  NVS-persisted. Boot with flags waits for liveness: node up adopts reality
-  and clears flags; node down holds flags with no background shutdown retries.
+## 💬 Telegram commands
 
-## Quick reference
+Type `/` in the bot chat to see the menu.
 
-- Pi (control plane): `pi@192.168.0.169` (wired LAN)
-- ESP32 (sensor/actuator): `192.168.0.178` (OTA-enabled)
-- Proxmox node: `192.168.0.50` (shutdown agent `:9999`, API `:8006`)
-
-## Telegram commands
-
-Available after typing `/` in the bot chat:
-
-| Command | Description |
+| Command | What it does |
 |---|---|
-| `/status` | Live status; during mains/WAN countdown edits in place every 5s. Stale sensor data is frozen and labeled last-known. |
-| `/diag` | Technical diagnostics: last mains change, flags, ledger, wake stats, PVE probe (up to 6s), stale-sensor banner |
-| `/on` | Wake the server, cancel a pending shutdown, or suspend an active countdown (override lasts until both causes clear). Honest when already waking. |
-| `/off` | Shut the server down (refuses if PVE API is unreachable; confirms offline via PVE API, not webhook ACK) |
-| `/mainsdelay` | `[1–720\|reset]` — set power-loss delay; no argument shows usage/current; `reset` = 5 min |
-| `/wantimeout` | `[5–120\|reset]` — set internet-loss delay; no argument shows usage/current; `reset` = 10 min |
-| `/missed` | Show alerts that failed both Telegram and ntfy |
-| `/history` | Recent outages newest first; multi-day end timestamps include the date |
+| `/status` | 📊 Power, internet and server status, with a live countdown during an outage |
+| `/on` | ▶️ Wake the server, or cancel a shutdown that's counting down |
+| `/off` | ⏹️ Shut the server down. It stays off until you send `/on` (if sent during a power cut, it wakes when power returns) |
+| `/mainsdelay 10` | ⏲️ Wait 10 minutes after a power cut before shutting down (1–720, `reset` = 5) |
+| `/wantimeout 20` | 🌐 Wait 20 minutes after an internet outage before shutting down (5–120, `reset` = 10) |
+| `/history` | 🗂️ Recent power and internet outages |
+| `/missed` | 📭 Alerts that couldn't be delivered |
+| `/diag` | 🔧 Technical details for troubleshooting |
 
-Telegram message semantics: critical/warning events send immediately, info
-events coalesce for 90s — one info event arrives as its normal message, while
-2+ become a compact `ℹ️ Updates` bullet digest; Telegram failure falls back to
-ntfy tagged `[TG FAILED]`. PVE-verified "Confirmed Online/Offline" is the single online/offline
-voice (`shutdown_webhook_ok` and `online_confirmed` are not notified directly;
-WAN suspect/cleared are log/handshake-only). Delay changes edit their pending
-message; a newer request marks the older one superseded; unconfirmed requests
-expire after 90s. Live message ids and pending confirmations persist across
-restarts and are cleaned up or adopted at startup.
+---
 
-## Key invariants
+## 🧰 What you need
 
-- Mains sensed by **optocoupler on GPIO 13 (D13), active-LOW** — never via network
-- ESP32 is the autonomy authority (countdowns, shutdown, WOL); the Pi is control plane only and never mutates ESP state
-- Event flow: ESP32 event ledger (seq + `GET /events?since=N`) → Pi reconciler; webhooks are fast-path nudges, ledger is authority
-- All secrets are `__PLACEHOLDER__` tokens in source, injected at deploy time from `.env`
-- Run `python3 scripts/sanitize.py` before every commit and before any push
+| Item | Notes |
+|---|---|
+| ESP32 dev board | Any common ESP32 board with WiFi |
+| PC817 optocoupler module | Ready-made module; see [wiring notes](hardware/optocoupler-wiring.md) |
+| 5V USB charger | Plug it into the **wall**, not into the UPS, so it loses power in a cut |
+| Raspberry Pi | Any model that runs Python 3 and systemd |
+| Proxmox server | Wake-on-LAN enabled in the BIOS, plus a small HTTP shutdown agent (not included in this repo) |
+| UPS | Powers the server, the Pi, the ESP32 and your router |
+
+> ⚠️ **Safety first:** never connect mains voltage to the ESP32 or the optocoupler. The USB charger provides the isolation. See [`hardware/optocoupler-wiring.md`](hardware/optocoupler-wiring.md).
+
+---
+
+## 🚀 Getting started
+
+```bash
+# 1. Add your settings (tokens, IPs, WiFi). This file never goes into git.
+cp .env.example .env && chmod 600 .env
+nano .env
+
+# 2. Run the checks
+python3 -m pytest -q
+python3 scripts/sanitize.py        # must report "clean"
+
+# 3. Deploy (both scripts refuse to run on a dirty git tree)
+./deploy/deploy-pi.sh --dry-run    # check without touching the Pi
+./deploy/deploy-pi.sh              # install the Pi bot, roll back on failure
+./deploy/ota-esp32.sh              # build and flash the ESP32 over WiFi
+```
+
+Both deploy scripts create a git tag only after a verified success. The ESP32 update refuses to run during an outage, a countdown, or a wake.
+
+---
+
+## 📁 Repository layout
+
+```text
+firmware/   🧠 ESP32 firmware (PlatformIO): power sensing, countdowns, shutdown, Wake-on-LAN
+pi/         🍓 Raspberry Pi bot: Telegram, ntfy, event sync, server checks, systemd unit
+hardware/   💡 Optocoupler wiring notes
+deploy/     🚀 Deploy scripts for the Pi and the ESP32
+scripts/    🔐 Secret scanner, secret injection, safe .env parser, ESP32 update pre-check
+tests/      🧪 409 automated tests
+```
+
+The `legacy` branch holds the old v1 system for reference.
+
+---
+
+<details>
+<summary><b>🔬 Technical details (for maintainers)</b></summary>
+
+**Source of truth:** [`UPGRADE_PLAN.md`](UPGRADE_PLAN.md) holds the full state machine, edge cases, event list (Appendix A) and timing table (Appendix B).
+
+### Roles
+- **ESP32** is the authority: GPIO 13 active-LOW sensing (50ms samples, 3s stability), countdowns, shutdown webhook, WOL, and an event ledger (`seq` + `GET /events?since=N`) saved in NVS.
+- **Pi** is the control plane only: it reconciles `/state` + `/events` every 15s, handles Telegram/ntfy and PVE API verification, and never changes ESP state on its own. Webhooks from the ESP are fast-path nudges carrying `&seq=` and a shared token. The ledger is the authority.
+
+### Timings
+| Rule | Value |
+|---|---|
+| Power cut confirmed | 3s stable |
+| Shutdown delay after a power cut | 5 min (`/mainsdelay` 1–720); 3 min within 1h of a completed wake |
+| Power return proof | 60s; the countdown pauses meanwhile and resumes if power drops again |
+| WAN probe | TCP `8.8.8.8:443` / `1.1.1.1:443` every 15s |
+| WAN handshake | 60s suspect → Pi double-check → confirm (ESP auto-confirms after 60s of Pi silence) |
+| Shutdown delay after a WAN outage | 10 min (`/wantimeout` 5–120); restore needs 30s sustained |
+| Shutdown webhook | retried every 10s, 6 attempts |
+| Wake | 30s settle → WOL ×3 → ping + TCP `:8006` every 15s → re-WOL every 120s, max 5 re-sends |
+| Wake right after a shutdown | WOL is held until the node is really off (no ping twice), up to 30 min |
+| Flicker guard | more than 2 flips → 5 min continuous power required; abort if down for more than 10s |
+
+### Manual commands
+- `/off` latches a manual shutdown that never auto-restores. Sent during a power cut, the server comes back when power returns.
+- `/on` during a countdown suspends auto-shutdown until both power and internet have fully recovered.
+
+### Secrets and deploy safety
+- Sources contain only `__PLACEHOLDER__` tokens. Real values live in the git-ignored `.env` (`0600`).
+- `scripts/load_env.py` parses `.env` without shell evaluation, and `scripts/inject.py` fills placeholders. It rejects empty required values and values containing quotes or backslashes.
+- Injected copies and `firmware.bin` exist only in `/dev/shm` and are deleted on exit. The OTA password reaches only the `pio` upload process, never argv or logs.
+- `scripts/sanitize.py` scans the working tree, staged files and unpushed commits. Run it before every commit and push.
+- Pi install: monitor `root:root 0700`, state dir `0700`, logs `0600`, timestamped backups. Deploy checks that the service stays up for 30s and restores the backup automatically on failure.
+- `scripts/ota_preflight.py` fails closed on bad or non-UPS `/state` and blocks OTA during any incident, countdown, wake/shutdown, or GPIO test override.
+
+### Local network (this install)
+- Pi `192.168.0.169`, ESP32 `192.168.0.178`, Proxmox `192.168.0.50` (agent `:9999`, API `:8006`)
+
+</details>
